@@ -370,12 +370,12 @@ page in well under a minute and never pulls the ~800 MB payload. That makes
 </details>
 
 <details>
-<summary><b>Why the interrupt priority is set through the registry</b></summary>
+<summary><b>How the combo boxes are driven, and why the registry write stays</b></summary>
 
 <br>
 
-**The Interrupt Policy/Priority combos cannot be automated at all.** Dumping one
-reads:
+**The Interrupt Policy/Priority and NVENC combos expose nothing to UI
+Automation.** Dumping one reads:
 
 ```
 MSIPriority: type=50003 enabled=yes patterns=none 0 descendant(s)
@@ -383,11 +383,29 @@ MSIPriority: type=50003 enabled=yes patterns=none 0 descendant(s)
 
 A ComboBox by control type that exposes *no* UI Automation patterns and has no
 children. ValuePattern, SelectionPattern, ExpandCollapse and LegacyIAccessible
-all come back empty, and focus-plus-type-ahead cannot be confirmed because there
-is nothing to read back. Three attempts failed before the dump made it obvious.
+all come back empty, so there is nothing to select with and nothing to read
+back from the control itself.
 
-So the UI is left alone and the priority is written straight to the GPU's device
-key after the install instead:
+They are driven by keyboard instead. Focus the control, press Home to land on
+the first entry, then one Down per step. Home rather than Down alone, because
+Down moves relative to whatever is already selected and is only correct on a
+combo that starts empty, while Home makes the position absolute and the
+sequence repeatable. Interrupt Priority takes entry 3, High. The NVENC patch
+target takes entry 0, which is the newest driver NVCleanstall offers.
+
+The NVENC one is not optional. Ticking the patch without choosing a version
+makes Next raise a modal instead of advancing, and the page wait names that
+dialog rather than sitting on it for the full download timeout.
+
+**The read-back comes from NVCleanstall's own settings.** It rewrites
+`PreviousTweaks` from its UI, so what is in that blob after a run is what the
+wizard actually had set. The check is one-directional and the code says so: a
+value that differs from the manifest proves the key presses missed, while a
+value that matches is only consistent with success, because the manifest had
+already written that same number before NVCleanstall started.
+
+The priority is **also** written straight to the GPU's device key after the
+install:
 
 ```
 HKLM\SYSTEM\CurrentControlSet\Enum\PCI\VEN_10DE&DEV_*\<instance>
@@ -398,6 +416,12 @@ The device is found by walking `Enum\PCI` for the instance whose `Service` is
 `nvlddmkm`, the value from the manifest is written, and it is read back to
 confirm. `0` Undefined, `1` Low, `2` Normal, `3` High. The driver only reads it
 at device start, which the reboot covers.
+
+Both halves earn their place. The device-key write is the only part that can be
+verified against real hardware, so it stays as the check. Setting it on the
+Tweaks page is what makes it last: a device-key write applies to the install
+that just ran, while a package built with the setting carries it every time
+that package is installed.
 
 </details>
 
@@ -435,9 +459,11 @@ The hash pin will stop the run. Then:
 ## Known Limits
 
 - The automation is validated against **NVCleanstall 1.19.0** only.
-- Combo boxes (Interrupt Policy/Priority, NVENC patch target) are logged but not
-  hard-verified in the UI; their values are enforced through the registry
-  manifest instead.
+- Combo boxes (Interrupt Priority, NVENC patch target) are set by keyboard
+  rather than through a UI Automation pattern, because they expose none. They
+  are read back from NVCleanstall's own saved settings, where a mismatch proves
+  a selection missed but a match only agrees with success. Interrupt Policy is
+  left at its default.
 - Secure Boot is fine. The re-signed package installs via NVCleanstall's own
   root certificate. **Do not enable Memory Integrity (HVCI)**; a patched,
   re-signed driver package will not load with it on.

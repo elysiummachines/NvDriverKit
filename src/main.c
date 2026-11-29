@@ -491,9 +491,22 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             theme_apply(hwnd);
         }
         if (LOWORD(wp) == IDC_CANCEL) {
-            InterlockedExchange(&g_cancel_flag, 1);
-            set_status(L"Cancelling after the current step...");
-            EnableWindow(g_cancel, FALSE);
+            /* Cancel is the only enabled button during a run, which makes it
+             * exactly where a stray Enter lands. Abandoning a driver install
+             * part-way is as disruptive as quitting outright, so it asks
+             * first, the same way WM_CLOSE already does. No is the default
+             * button, so a second stray Enter dismisses the prompt rather
+             * than confirming it. */
+            if (InterlockedCompareExchange(&g_running, 0, 0) == 0 ||
+                MessageBoxW(hwnd,
+                    L"Stop the driver run after the current step?\n\n"
+                    L"The driver may be left part-installed.",
+                    L"NvDriverKit",
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+                InterlockedExchange(&g_cancel_flag, 1);
+                set_status(L"Cancelling after the current step...");
+                EnableWindow(g_cancel, FALSE);
+            }
         }
         return 0;
 

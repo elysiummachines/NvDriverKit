@@ -35,7 +35,7 @@
 #include <wchar.h>
 
 #define NVDK_NAME     L"NvDriverKit"
-#define NVDK_VERSION  L"1.2.0"
+#define NVDK_VERSION  L"1.2.1"
 
 /* --------------------------------------------------------------------------
  * Pins. The UI automation below is written against one exact NVCleanstall
@@ -45,6 +45,10 @@
 #define NVCS_WINDOW_TITLE       L"NVCleanstall v1.19.0"
 #define NVCS_SIGNER_THUMBPRINT  L"67E2A5706E605E7594D82CC9D00C804742D307B7"
 #define NVCS_SIGNER_CN          L"TechPowerUp LLC"
+/* The installer is searched for by this exact name, never by a wildcard, so
+ * the version stays pinned here with the rest of them. Locating the file is
+ * automatic; accepting a different build is not. */
+#define NVCS_FILENAME           L"NVCleanstall_1.19.0.exe"
 
 /* AutomationIds confirmed by --probe against NVCleanstall 1.19.0.
  * Page 1 and the Finished page are mapped; the Components and Tweaks pages
@@ -245,6 +249,11 @@ BOOL tw_write_manifest(void);
  * Differences are appended to problems (may be NULL). */
 BOOL tw_verify_registry(wchar_t *problems, size_t cch);
 
+/* One integer out of PreviousTweaks as it stands now. Read after the wizard
+ * has run it reports NVCleanstall's own UI state, which is the only read-back
+ * the combo boxes have. */
+BOOL tw_read_int(const wchar_t *key, int *out);
+
 /* --------------------------------------------------------------------------
  * UI Automation helpers (uia.c)
  * -------------------------------------------------------------------------- */
@@ -292,6 +301,7 @@ BOOL     uia_invoke(UiaEl *el);                   /* buttons, links */
 BOOL     uia_get_value(UiaEl *el, wchar_t *out, size_t cch);
 BOOL     uia_set_value(UiaEl *el, const wchar_t *text);
 BOOL     uia_scroll_into_view(UiaEl *el);
+BOOL     uia_set_focus(UiaEl *el);                /* pattern-less controls */
 
 /* Collect the names of every descendant of the given control type.
  * Used by --probe to re-map the UI after an NVCleanstall update. */
@@ -330,6 +340,8 @@ typedef struct {
     wchar_t package_dir[NVDK_MAX_PATH];   /* where the built package is saved */
     wchar_t exec_dir[NVDK_MAX_PATH];      /* admin-only dir the package runs from */
     wchar_t config_ini[NVDK_MAX_PATH];    /* data_dir\config.ini */
+    wchar_t nvcs_prev[NVDK_MAX_PATH];     /* dead path the ini held, if any */
+    BOOL    nvcs_relocated;               /* cfg_load replaced a dead nvcleanstall */
     BOOL    dry_run;                      /* drive the wizard, never install */
     BOOL    force;                        /* reinstall even if already current */
 } RunConfig;

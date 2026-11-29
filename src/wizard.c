@@ -13,6 +13,8 @@ static const GUID k_FOLDERID_Documents =
     {0xfdd39ad0,0x238f,0x46af,{0xad,0xb4,0x6c,0x85,0x48,0x03,0x69,0xc7}};
 static const GUID k_FOLDERID_Desktop =
     {0xb4bfcc3a,0xdb2c,0x424c,{0xb0,0x29,0x7f,0xe9,0x9a,0x87,0xc6,0x41}};
+static const GUID k_FOLDERID_Downloads =
+    {0x374de290,0x123f,0x4565,{0x91,0x64,0x39,0xc4,0x92,0x5e,0x46,0x7b}};
 
 #define T_WINDOW_MS    60000      /* NVCleanstall main window appears */
 #define T_PAGE_MS      45000      /* normal page transition */
@@ -21,6 +23,7 @@ static const GUID k_FOLDERID_Desktop =
 #define T_INSTALL_MS   3600000    /* driver install: 60 min */
 #define T_CAPTURE_MS   600000     /* settings capture: 10 min, which allows for
                                      a first-use Profile Inspector download */
+#define T_BEAT_MS      30000      /* how often a long wait says it is alive */
 
 static BOOL cancelled(volatile LONG *flag)
 {
@@ -215,6 +218,44 @@ BOOL proc_run(const wchar_t *exe, const wchar_t *args, BOOL show_console,
     return TRUE;
 }
 
+/* NVCleanstall is adopted into a job that dies with this process. Quitting
+ * mid-run used to leave it running, still holding its own staged copy open,
+ * which made the NEXT run fail to stage with a bare sharing violation.
+ *
+ * The driver installer is deliberately NOT adopted. Killing a half-finished
+ * driver install because the user closed a window is far worse than leaving a
+ * process running, so that one is left to finish on its own.
+ *
+ * The job handle is never closed: the kill is triggered by the last handle to
+ * it going away, which is precisely what should happen when we exit. */
+static HANDLE g_child_job = NULL;
+
+static void job_adopt(HANDLE proc)
+{
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
+
+    if (!proc) return;
+
+    if (!g_child_job) {
+        g_child_job = CreateJobObjectW(NULL, NULL);
+        if (!g_child_job) return;
+        ZeroMemory(&li, sizeof(li));
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(g_child_job,
+                                     JobObjectExtendedLimitInformation,
+                                     &li, sizeof(li))) {
+            CloseHandle(g_child_job);
+            g_child_job = NULL;
+            return;
+        }
+    }
+
+    if (!AssignProcessToJobObject(g_child_job, proc))
+        log_write(LG_WARN, L"Could not tie NVCleanstall to this process (%lu). "
+                           L"Quitting mid-run may leave it running.",
+                  GetLastError());
+}
+
 /* ====================================================================
  *  Configuration
  * ==================================================================== */
@@ -244,11 +285,113 @@ static void exe_sibling(const wchar_t *leaf, wchar_t *out)
     wcsncat(out, leaf, NVDK_MAX_PATH - wcslen(out) - 1);
 }
 
+/* Builds "<the directory holding this exe's directory>\<leaf>". The release zip
+ * unpacks into its own versioned folder, so an installer downloaded next to the
+ * zip ends up one level above the exe rather than beside it. Leaves out empty
+ * if the module path cannot be read or has no parent to step into. */
+static void exe_parent_sibling(const wchar_t *leaf, wchar_t *out)
+{
+    wchar_t *slash;
+    DWORD    n;
+
+    n = GetModuleFileNameW(NULL, out, NVDK_MAX_PATH);
+    if (n == 0 || n >= NVDK_MAX_PATH) { out[0] = L'\0'; return; }
+    out[NVDK_MAX_PATH - 1] = L'\0';
+
+    slash = wcsrchr(out, L'\\');          /* drop the file name */
+    if (!slash) { out[0] = L'\0'; return; }
+    *slash = L'\0';
+    slash = wcsrchr(out, L'\\');          /* drop the containing directory */
+    if (!slash) { out[0] = L'\0'; return; }
+    slash[1] = L'\0';
+    wcsncat(out, leaf, NVDK_MAX_PATH - wcslen(out) - 1);
+}
+
+/* Builds "<known folder>\<leaf>", or leaves out empty if that folder has no
+ * path on this machine. Used for the real Downloads location, which the user
+ * may have redirected to any drive. */
+static void known_sibling(const GUID *id, const wchar_t *leaf, wchar_t *out)
+{
+    wchar_t *dir = NULL;
+
+    out[0] = L'\0';
+    if (FAILED(SHGetKnownFolderPath(id, 0, NULL, &dir)) || !dir) return;
+    _snwprintf(out, NVDK_MAX_PATH, L"%s\\%s", dir, leaf);
+    out[NVDK_MAX_PATH - 1] = L'\0';
+    CoTaskMemFree(dir);
+}
+
+static BOOL file_present(const wchar_t *path)
+{
+    DWORD a;
+
+    if (!path || !path[0]) return FALSE;
+    a = GetFileAttributesW(path);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+#define NVCS_SEARCH_MAX 4
+
+/* Appends path to the candidate list, skipping blanks and anything already
+ * listed, so a machine where two of the locations coincide does not report the
+ * same directory twice. */
+static int nvcs_push(wchar_t cand[NVCS_SEARCH_MAX][NVDK_MAX_PATH], int n,
+                     const wchar_t *path)
+{
+    int i;
+
+    if (!path || !path[0] || n >= NVCS_SEARCH_MAX) return n;
+    for (i = 0; i < n; i++)
+        if (_wcsicmp(cand[i], path) == 0) return n;
+    wcsncpy(cand[n], path, NVDK_MAX_PATH - 1);
+    cand[n][NVDK_MAX_PATH - 1] = L'\0';
+    return n + 1;
+}
+
+/* Every place NVCleanstall is looked for, in order. Built as a list rather than
+ * resolved on the spot so preflight can print exactly what it checked, which is
+ * the one thing a "not found" message needs to say. */
+static int nvcs_candidates(wchar_t cand[NVCS_SEARCH_MAX][NVDK_MAX_PATH])
+{
+    wchar_t tmp[NVDK_MAX_PATH];
+    int     n = 0;
+
+    exe_sibling(NVCS_FILENAME, tmp);
+    n = nvcs_push(cand, n, tmp);
+    exe_parent_sibling(NVCS_FILENAME, tmp);
+    n = nvcs_push(cand, n, tmp);
+    known_sibling(&k_FOLDERID_Downloads, NVCS_FILENAME, tmp);
+    n = nvcs_push(cand, n, tmp);
+    n = nvcs_push(cand, n, NVCS_FILENAME);
+    return n;
+}
+
+/* First candidate that is actually on disk. Falls back to the first candidate
+ * so the config still gets a path that means something on this machine, rather
+ * than one left over from whichever machine the default was typed on. */
+static void nvcs_default(wchar_t *out)
+{
+    wchar_t cand[NVCS_SEARCH_MAX][NVDK_MAX_PATH];
+    int     n, i;
+
+    n = nvcs_candidates(cand);
+    for (i = 0; i < n; i++) {
+        if (file_present(cand[i])) {
+            wcsncpy(out, cand[i], NVDK_MAX_PATH - 1);
+            out[NVDK_MAX_PATH - 1] = L'\0';
+            return;
+        }
+    }
+    wcsncpy(out, cand[0], NVDK_MAX_PATH - 1);
+    out[NVDK_MAX_PATH - 1] = L'\0';
+}
+
 BOOL cfg_load(RunConfig *cfg)
 {
     wchar_t *pd = NULL;
     wchar_t ini[NVDK_MAX_PATH];
     wchar_t post_default[NVDK_MAX_PATH];
+    wchar_t nvcs_fallback[NVDK_MAX_PATH];
 
     ZeroMemory(cfg, sizeof(*cfg));
 
@@ -287,9 +430,23 @@ BOOL cfg_load(RunConfig *cfg)
     wcsncpy(cfg->config_ini, ini, NVDK_MAX_PATH - 1);
     cfg->config_ini[NVDK_MAX_PATH - 1] = L'\0';
 
+    nvcs_default(nvcs_fallback);
     GetPrivateProfileStringW(L"paths", L"NVCleanstall",
-        L"F:\\Windows\\Downloads\\NVCleanstall_1.19.0.exe",
-        cfg->nvcleanstall, NVDK_MAX_PATH, ini);
+        nvcs_fallback, cfg->nvcleanstall, NVDK_MAX_PATH, ini);
+
+    /* A configured path that no longer resolves is stale, not fatal. Drive
+     * letters move when a machine is rebuilt, and every release through 1.2.0
+     * wrote an absolute path into this key on first run, so an upgrade would
+     * otherwise go on reading a dead path forever. Nothing is logged from here:
+     * cfg_load runs before the log sink is attached, so the swap is recorded on
+     * the config and preflight is what reports it. */
+    if (!file_present(cfg->nvcleanstall) && file_present(nvcs_fallback)) {
+        wcsncpy(cfg->nvcs_prev, cfg->nvcleanstall, NVDK_MAX_PATH - 1);
+        cfg->nvcs_prev[NVDK_MAX_PATH - 1] = L'\0';
+        wcsncpy(cfg->nvcleanstall, nvcs_fallback, NVDK_MAX_PATH - 1);
+        cfg->nvcleanstall[NVDK_MAX_PATH - 1] = L'\0';
+        cfg->nvcs_relocated = TRUE;
+    }
     exe_sibling(L"NvPostInstall.ps1", post_default);
     if (!post_default[0])
         wcsncpy(post_default, L"NvPostInstall.ps1", NVDK_MAX_PATH - 1);
@@ -370,7 +527,15 @@ static BOOL stage_input(const RunConfig *cfg, const wchar_t *src,
     out_path[NVDK_MAX_PATH - 1] = L'\0';
 
     if (!CopyFileW(src, out_path, FALSE)) {
-        log_write(LG_FAIL, L"Could not stage %s (%lu)", leaf, GetLastError());
+        DWORD err = GetLastError();
+        /* A bare "(32)" sends people hunting. The cause is almost always a copy
+         * left running by an earlier run, holding its own image open. */
+        if (err == ERROR_SHARING_VIOLATION)
+            log_write(LG_FAIL, L"%s is still running from %s and cannot be "
+                               L"replaced. Close it and run again.",
+                      leaf, out_path);
+        else
+            log_write(LG_FAIL, L"Could not stage %s (%lu)", leaf, err);
         return FALSE;
     }
     if (!sec_sha256_file(out_path, hash_dst, 80) || _wcsicmp(hash_src, hash_dst) != 0) {
@@ -461,13 +626,127 @@ static BOOL check_settings_capture(void)
  *  Wizard page helpers
  * ==================================================================== */
 
+static const wchar_t *const k_pages[] = {
+    PAGE_DRIVER, PAGE_COMPONENTS, PAGE_TWEAKS, PAGE_FINISHED
+};
+
+/* Name of a page we recognise that is in the tree right now, other than the
+ * one being waited for. Used to say something useful during a long wait
+ * instead of sitting silent. */
+static const wchar_t *visible_page(UiaCtx *ctx, UiaEl *win,
+                                   const wchar_t *except)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof(k_pages) / sizeof(k_pages[0]); i++) {
+        UiaEl *el;
+        if (wcscmp(k_pages[i], except) == 0) continue;
+        el = uia_find_by_name(ctx, win, k_pages[i], CT_ANY);
+        if (el) { uia_release(el); return k_pages[i]; }
+    }
+    return NULL;
+}
+
+/* Blocks physical keyboard and mouse input for the length of a scripted click
+ * sequence. UI Automation drives controls through their providers rather than
+ * by synthesising input, so blocking does not interfere with the automation
+ * itself - only with a stray key landing on the wizard mid-sequence.
+ *
+ * Deliberately NOT held across the download, build or install waits. Those run
+ * for up to 45 minutes and a hang while input is blocked would leave the
+ * machine unusable. Every caller releases the block before acting on the
+ * result, so no failure path can exit with the keyboard dead. Windows never
+ * blocks Ctrl+Alt+Del, which remains the escape hatch.
+ *
+ * A failure to block is logged once and otherwise ignored: losing the guard is
+ * not a reason to abort a driver install. */
+static void input_guard(BOOL on)
+{
+    static BOOL warned = FALSE;
+
+    if (!BlockInput(on) && on && !warned) {
+        warned = TRUE;
+        log_write(LG_WARN, L"Could not block input (error %lu). Avoid touching "
+                           L"the keyboard while the wizard is being driven.",
+                  GetLastError());
+    }
+}
+
+/* The wizard window being driven, recorded once it is found so that the page
+ * waits can tell a slow page from one that is blocked behind a dialog. */
+static DWORD g_nvcs_pid  = 0;
+static HWND  g_nvcs_hwnd = NULL;
+
+typedef struct { DWORD pid; HWND skip; HWND found; } PopupSearch;
+
+static BOOL CALLBACK enum_popup_cb(HWND h, LPARAM lp)
+{
+    PopupSearch *s = (PopupSearch *)lp;
+    DWORD pid = 0;
+
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != s->pid || h == s->skip) return TRUE;
+    if (!IsWindowVisible(h) || GetWindowTextLengthW(h) == 0) return TRUE;
+    s->found = h;
+    return FALSE;
+}
+
+/* The dialog the wizard is blocked on, or NULL.
+ *
+ * Windows disables the owner while a modal is up, so IsWindowEnabled is the
+ * test - it cannot be fooled by a tooltip or a balloon the way enumerating
+ * visible windows alone can. The enumeration only runs afterwards, to name
+ * the thing.
+ *
+ * This matters because a blocked page and a slow page look identical from the
+ * outside: the header never changes either way. NVCleanstall raises a dialog
+ * when a tweak is ticked but not configured - the NVENC patch with no target
+ * version is the one that bit us - and without this the run sat silently for
+ * the full download timeout against a wizard that had never started. */
+static HWND modal_window(void)
+{
+    PopupSearch s;
+
+    if (!g_nvcs_hwnd || !g_nvcs_pid)   return NULL;
+    if (IsWindowEnabled(g_nvcs_hwnd))  return NULL;
+
+    s.pid   = g_nvcs_pid;
+    s.skip  = g_nvcs_hwnd;
+    s.found = NULL;
+    EnumWindows(enum_popup_cb, (LPARAM)&s);
+    return s.found;
+}
+
+/* One key press into whatever has focus.
+ *
+ * Safe to call inside input_guard: BlockInput stops physical input, but
+ * SendInput from the thread that called it is still delivered, and every
+ * caller here runs on that thread. */
+static void send_key(WORD vk)
+{
+    INPUT in[2];
+
+    ZeroMemory(in, sizeof(in));
+    in[0].type     = INPUT_KEYBOARD;
+    in[0].ki.wVk   = vk;
+    in[1].type     = INPUT_KEYBOARD;
+    in[1].ki.wVk   = vk;
+    in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, in, sizeof(INPUT));
+}
+
 static BOOL wait_page(UiaCtx *ctx, UiaEl *win, const wchar_t *header,
                       DWORD timeout_ms, volatile LONG *cancel)
 {
     DWORD start = GetTickCount();
+    DWORD beat  = start;
+    BOOL  noted = FALSE;
+
     log_write(LG_INFO, L"Waiting for page \"%s\"...", header);
     for (;;) {
         UiaEl *h;
+        DWORD  now;
+
         if (cancelled(cancel)) return FALSE;
         h = uia_find_by_name(ctx, win, header, CT_ANY);
         if (h) {
@@ -475,10 +754,64 @@ static BOOL wait_page(UiaCtx *ctx, UiaEl *win, const wchar_t *header,
             log_write(LG_OK, L"Page: %s", header);
             return TRUE;
         }
-        if (GetTickCount() - start >= timeout_ms) {
+
+        now = GetTickCount();
+        if (now - start >= timeout_ms) {
             log_write(LG_FAIL, L"Page \"%s\" did not appear within %lu s",
                       header, timeout_ms / 1000);
             return FALSE;
+        }
+
+        /* Blocked behind a dialog. Checked a second time after a pause so a
+         * dialog the wizard puts up and takes down itself is not reported as
+         * a failure. Nothing here can answer it: a dialog nobody anticipated
+         * is exactly the case where clicking a button at random is worse than
+         * stopping, so it is named, its contents dumped, and the run ends. */
+        {
+            HWND dlg = modal_window();
+            if (dlg) {
+                Sleep(800);
+                dlg = modal_window();
+            }
+            if (dlg) {
+                wchar_t title[256] = L"";
+                UiaEl  *d;
+
+                GetWindowTextW(dlg, title, 256);
+                log_write(LG_FAIL, L"NVCleanstall is waiting on a dialog%s%s%s. "
+                          L"\"%s\" cannot appear until it is answered.",
+                          title[0] ? L": \"" : L"", title, title[0] ? L"\"" : L"",
+                          header);
+                d = uia_from_hwnd(ctx, dlg);
+                if (d) {
+                    uia_dump_tree(ctx, d, 4);
+                    uia_release(d);
+                }
+                return FALSE;
+            }
+        }
+
+        /* A silent 45 minute wait is indistinguishable from a hang, so say
+         * periodically that it is still alive, and name the page the wizard
+         * looks to be sitting on if it is one we know.
+         *
+         * This warns rather than aborts on purpose. Whether an earlier page
+         * legitimately stays in the tree while the download runs has not been
+         * established here, and ending a valid 45 minute run on that guess
+         * would be worse than a stale warning. */
+        if (now - beat >= T_BEAT_MS) {
+            beat = now;
+            log_write(LG_INFO, L"Still waiting for \"%s\" (%lu s elapsed)",
+                      header, (now - start) / 1000);
+            if (!noted) {
+                const wchar_t *seen = visible_page(ctx, win, header);
+                if (seen) {
+                    noted = TRUE;
+                    log_write(LG_WARN, L"The wizard looks to be on \"%s\". If a "
+                              L"keystroke reached it, this run is off-script.",
+                              seen);
+                }
+            }
         }
         Sleep(400);
     }
@@ -558,6 +891,101 @@ static BOOL ensure_checkbox_id(UiaCtx *ctx, UiaEl *win, const wchar_t *id,
     log_write(LG_OK, L"%-44s %s", label, want ? L"on" : L"off");
     uia_release(el);
     return TRUE;
+}
+
+/* Move a combo to the entry at the given index.
+ *
+ * These combos expose no UI Automation patterns at all, so Select, Value and
+ * ExpandCollapse are all unavailable and the usual set-then-read-back cannot
+ * be done here. Focus plus key presses is the one route left: a WPF ComboBox
+ * responds to Home and to the arrow keys whether or not the list is open.
+ *
+ * Home first, then one Down per step. Down alone would be wrong: it moves
+ * relative to whatever is selected already, so it only lands where intended
+ * when the combo starts empty. Home makes the position absolute, so the
+ * sequence puts the same entry in the box however many times it runs.
+ *
+ * A combo with fewer entries than the index asked for stops at its last one
+ * rather than wrapping, which is why nothing here treats a short list as an
+ * error - it cannot see the list at all. tweaks_read_back checks afterwards
+ * against what NVCleanstall writes to its own settings. */
+static BOOL combo_pick(UiaCtx *ctx, UiaEl *win, const wchar_t *id, int index)
+{
+    UiaEl  *el = uia_find_by_id(ctx, win, id);
+    wchar_t name[256] = L"";
+    BOOL    enabled = TRUE;
+    int     i;
+
+    if (!el) {
+        log_write(LG_WARN, L"Combo \"%s\" not found", id);
+        return FALSE;
+    }
+    uia_scroll_into_view(el);
+
+    if (uia_is_enabled(el, &enabled) && !enabled) {
+        log_write(LG_WARN, L"Combo \"%s\" is disabled - left at default", id);
+        uia_release(el);
+        return FALSE;
+    }
+
+    if (!uia_set_focus(el)) {
+        log_write(LG_WARN, L"Could not focus \"%s\" - left at default", id);
+        uia_release(el);
+        return FALSE;
+    }
+    Sleep(250);
+    send_key(VK_HOME);
+    for (i = 0; i < index; i++) {
+        Sleep(120);
+        send_key(VK_DOWN);
+    }
+    Sleep(350);
+
+    if (uia_get_name(el, name, 256) && name[0])
+        log_write(LG_OK, L"%-44s entry %d (\"%s\")", id, index, name);
+    else
+        log_write(LG_OK, L"%-44s entry %d selected (no read-back available)", id, index);
+
+    uia_release(el);
+    return TRUE;
+}
+
+/* What NVCleanstall itself says the combos ended up on, once the wizard has
+ * moved past the tweak page.
+ *
+ * NVCleanstall rewrites PreviousTweaks from its own UI, so this is as close
+ * to a read-back as controls with no UI Automation patterns are going to get.
+ * It only cuts one way. A number that differs from the manifest proves the
+ * key presses did not land. A number that matches is consistent with success
+ * but does not prove it, because tw_write_manifest put that same number there
+ * before NVCleanstall started, and nothing here can tell an unchanged value
+ * from a value NVCleanstall chose to write.
+ *
+ * A mismatch warns rather than fails. By this point the package is already
+ * built or about to be, and the interrupt priority is still written to the
+ * device key after the install, so a missed selection costs the baked-in
+ * setting, not the run. */
+static void combo_read_back(void)
+{
+    static const wchar_t *const keys[] = { L"MSIPriority", L"NvEncPatchVersions" };
+    size_t i;
+
+    for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        int want = tw_int(keys[i], -1);
+        int got  = -1;
+
+        if (want < 0) continue;
+        if (!tw_read_int(keys[i], &got)) {
+            log_write(LG_WARN, L"Could not read \"%s\" back from NVCleanstall's "
+                               L"settings", keys[i]);
+            continue;
+        }
+        if (got == want)
+            log_write(LG_OK, L"%-44s reads back as %d", keys[i], got);
+        else
+            log_write(LG_WARN, L"%-44s reads back as %d, expected %d - the key "
+                               L"presses did not land", keys[i], got, want);
+    }
 }
 
 /* ====================================================================
@@ -715,22 +1143,35 @@ static BOOL page_tweaks(UiaCtx *ctx, UiaEl *win)
      *
      * so there is no route to read or drive them - not ExpandCollapse, not
      * Selection, not Value, not LegacyIAccessible, and type-ahead cannot be
-     * confirmed. Nothing is attempted here. The interrupt priority is instead
-     * written straight to the device key after the install, where it can be
-     * verified; see nv_set_interrupt_priority. */
+     * confirmed. The interrupt priority is instead written straight to the
+     * device key after the install, where it can be verified; see
+     * nv_set_interrupt_priority, and the two MSI combos are left alone here.
+     *
+     * NvEncPatchVersions has no such escape hatch. The patch rewrites a driver
+     * DLL while NVCleanstall builds the package, so there is no "afterwards"
+     * to fix it up in - it is chosen on this page or not at all. It is also
+     * not optional: with the patch ticked and no version chosen, Next does
+     * nothing but raise a dialog. The list is ordered newest first, so its
+     * first entry is the latest version.
+     *
+     * The interrupt priority is set here too. Writing it to the device key
+     * after the install does work, but only for the install that just ran:
+     * the next driver package carries the default again. Choosing it on this
+     * page bakes it into the package instead. nv_set_interrupt_priority stays
+     * where it is, because it is the only half of this that can read the
+     * result back and prove it. */
     {
-        const wchar_t *ids[] = { L"MSIPolicy", L"MSIPriority", L"NvEncPatchVersions" };
-        size_t c;
-        for (c = 0; c < 3; c++) {
-            UiaEl *el = uia_find_by_id(ctx, win, ids[c]);
-            if (!el) {
-                log_write(LG_WARN, L"Combo \"%s\" not found", ids[c]);
-                continue;
-            }
-            log_write(LG_INFO, L"%-44s left at default (exposes no UIA patterns)", ids[c]);
+        UiaEl *el = uia_find_by_id(ctx, win, L"MSIPolicy");
+        if (el) {
+            log_write(LG_INFO, L"%-44s left at default (exposes no UIA patterns)",
+                      L"MSIPolicy");
             uia_release(el);
+        } else {
+            log_write(LG_WARN, L"Combo \"MSIPolicy\" not found");
         }
     }
+    combo_pick(ctx, win, L"MSIPriority", tw_int(L"MSIPriority", 3));
+    combo_pick(ctx, win, L"NvEncPatchVersions", tw_int(L"NvEncPatchVersions", 0));
 
     log_write(LG_OK, L"All tweak checkboxes set and read back");
     return click_by_id(ctx, win, ID_BUTTON_NEXT);
@@ -876,6 +1317,26 @@ RunResult wizard_run(const RunConfig *cfg, volatile LONG *cancel)
     if (!check_settings_capture())
         return RUN_ABORTED;
 
+    /* Reported here rather than in cfg_load, which runs before there is
+     * anywhere to report to. Swapping out the executable we are about to run
+     * elevated is not something to do quietly. */
+    if (cfg->nvcs_relocated)
+        log_write(LG_WARN, L"config.ini pointed at %s, which is gone. Using %s",
+                  cfg->nvcs_prev, cfg->nvcleanstall);
+
+    if (!file_present(cfg->nvcleanstall)) {
+        wchar_t cand[NVCS_SEARCH_MAX][NVDK_MAX_PATH];
+        int     n, i;
+
+        log_write(LG_FAIL, L"NVCleanstall 1.19.0 not found. Checked:");
+        n = nvcs_candidates(cand);
+        for (i = 0; i < n; i++)
+            log_write(LG_INFO, L"    %s", cand[i]);
+        log_write(LG_INFO, L"Set [paths] NVCleanstall in %s to point at it.",
+                  cfg->config_ini);
+        return RUN_ABORTED;
+    }
+
     if (!stage_input(cfg, cfg->nvcleanstall, L"NVCleanstall.exe", TRUE,
                      L"nvcleanstall_sha256", nvcs))
         return RUN_ABORTED;
@@ -900,6 +1361,7 @@ RunResult wizard_run(const RunConfig *cfg, volatile LONG *cancel)
     log_write(LG_STEP, L"Launching NVCleanstall");
     if (!proc_run(nvcs, NULL, FALSE, 0, NULL, &hproc))
         return RUN_ERROR;
+    job_adopt(hproc);
     pid = GetProcessId(hproc);
 
     {
@@ -914,6 +1376,11 @@ RunResult wizard_run(const RunConfig *cfg, volatile LONG *cancel)
         }
     }
     Sleep(1200);
+
+    /* Recorded for modal_window, which the page waits use to tell a page that
+     * is slow from one that is blocked behind a dialog. */
+    g_nvcs_pid  = pid;
+    g_nvcs_hwnd = hwnd;
 
     if (!uia_init(&ctx)) goto cleanup;
     win = uia_from_hwnd(ctx, hwnd);
@@ -932,7 +1399,13 @@ RunResult wizard_run(const RunConfig *cfg, volatile LONG *cancel)
 
     log_write(LG_STEP, L"Checking for a newer driver");
     if (!wait_page(ctx, win, PAGE_DRIVER, T_PAGE_MS, cancel)) { dump_on_failure(ctx, win); goto cleanup; }
-    if (!page_driver(ctx, win, &before, avail, &up_to_date, cfg->force)) { dump_on_failure(ctx, win); goto cleanup; }
+    {
+        BOOL ok;
+        input_guard(TRUE);
+        ok = page_driver(ctx, win, &before, avail, &up_to_date, cfg->force);
+        input_guard(FALSE);
+        if (!ok) { dump_on_failure(ctx, win); goto cleanup; }
+    }
 
     if (up_to_date && !cfg->force) {
         log_write(LG_OK, L"Up to date - driver %s is current. Nothing to do.",
@@ -944,14 +1417,28 @@ RunResult wizard_run(const RunConfig *cfg, volatile LONG *cancel)
 
     log_write(LG_STEP, L"Selecting components");
     if (!wait_page(ctx, win, PAGE_COMPONENTS, T_PAGE_MS, cancel)) { dump_on_failure(ctx, win); goto cleanup; }
-    if (!page_components(ctx, win)) { dump_on_failure(ctx, win); goto cleanup; }
+    {
+        BOOL ok;
+        input_guard(TRUE);
+        ok = page_components(ctx, win);
+        input_guard(FALSE);
+        if (!ok) { dump_on_failure(ctx, win); goto cleanup; }
+    }
 
     log_write(LG_STEP, L"Applying installation tweaks");
     if (!wait_page(ctx, win, PAGE_TWEAKS, T_PAGE_MS, cancel)) { dump_on_failure(ctx, win); goto cleanup; }
-    if (!page_tweaks(ctx, win)) { dump_on_failure(ctx, win); goto cleanup; }
+    {
+        BOOL ok;
+        input_guard(TRUE);
+        ok = page_tweaks(ctx, win);
+        input_guard(FALSE);
+        if (!ok) { dump_on_failure(ctx, win); goto cleanup; }
+    }
 
     log_write(LG_STEP, L"Downloading and repacking the driver");
     if (!wait_page(ctx, win, PAGE_FINISHED, T_DOWNLOAD_MS, cancel)) { dump_on_failure(ctx, win); goto cleanup; }
+
+    combo_read_back();
 
     if (cfg->dry_run) {
         log_write(LG_OK, L"Dry run: reached the Finished page. Stopping before build.");
@@ -1403,6 +1890,7 @@ BOOL wizard_probe(const RunConfig *cfg)
     log_write(LG_STEP, L"Probe mode - dumping the NVCleanstall control tree");
     if (!proc_run(cfg->nvcleanstall, NULL, FALSE, 0, NULL, &hproc))
         return FALSE;
+    job_adopt(hproc);
     pid = GetProcessId(hproc);
 
     start = GetTickCount();
