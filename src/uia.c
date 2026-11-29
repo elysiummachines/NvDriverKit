@@ -407,6 +407,15 @@ BOOL uia_scroll_into_view(UiaEl *el)
     return SUCCEEDED(hr);
 }
 
+/* Keyboard focus. The last resort for a control that exposes no pattern:
+ * focus it, then send it a key. Everything else in this file drives a
+ * provider directly and never depends on where focus happens to be. */
+BOOL uia_set_focus(UiaEl *el)
+{
+    if (!el) return FALSE;
+    return SUCCEEDED(IUIAutomationElement_SetFocus(el->e));
+}
+
 /* Build a "control type == t" condition. Caller releases. */
 static IUIAutomationCondition *type_cond(UiaCtx *ctx, int t)
 {

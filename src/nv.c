@@ -337,36 +337,72 @@ static BOOL json_lookup(const wchar_t *json, const wchar_t *key,
     return TRUE;
 }
 
-BOOL tw_verify_registry(wchar_t *problems, size_t cch)
+/* The PreviousTweaks blob as it stands right now, or NULL. Caller frees.
+ *
+ * NVCleanstall rewrites this value from its own UI, so reading it after the
+ * wizard has been driven reports what the wizard actually had set rather than
+ * what was written into it beforehand. */
+static wchar_t *tw_read_json(void)
 {
     wchar_t *json = NULL;
     HKEY     key = NULL;
     DWORD    cb = 0, type = 0;
+
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, NVCS_REG_KEY, 0, KEY_QUERY_VALUE, &key)
+            != ERROR_SUCCESS)
+        return NULL;
+
+    if (RegQueryValueExW(key, NVCS_REG_VALUE, NULL, &type, NULL, &cb)
+            != ERROR_SUCCESS || type != REG_SZ) {
+        RegCloseKey(key);
+        return NULL;
+    }
+    json = (wchar_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cb + sizeof(wchar_t));
+    if (!json) { RegCloseKey(key); return NULL; }
+
+    if (RegQueryValueExW(key, NVCS_REG_VALUE, NULL, &type, (BYTE *)json, &cb)
+            != ERROR_SUCCESS) {
+        HeapFree(GetProcessHeap(), 0, json);
+        RegCloseKey(key);
+        return NULL;
+    }
+    RegCloseKey(key);
+    return json;
+}
+
+/* One integer out of that blob.
+ *
+ * Read after the wizard has run, this is the only read-back the combo boxes
+ * have, since they expose nothing to UI Automation. It is not symmetric: a
+ * value that does not match proves the selection did not take, while a value
+ * that matches is only consistent with it, because the same number was
+ * written into the blob before NVCleanstall ever started. */
+BOOL tw_read_int(const wchar_t *key, int *out)
+{
+    wchar_t *json = tw_read_json();
+    wchar_t  got[64];
+    BOOL     ok = FALSE;
+
+    if (!json) return FALSE;
+    if (json_lookup(json, key, got, 64)) {
+        *out = _wtoi(got);
+        ok = TRUE;
+    }
+    HeapFree(GetProcessHeap(), 0, json);
+    return ok;
+}
+
+BOOL tw_verify_registry(wchar_t *problems, size_t cch)
+{
+    wchar_t *json;
     size_t   n, i;
     const Tweak *m = tw_manifest(&n);
     BOOL     ok = TRUE;
 
     if (problems && cch) problems[0] = L'\0';
 
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, NVCS_REG_KEY, 0, KEY_QUERY_VALUE, &key)
-            != ERROR_SUCCESS)
-        return FALSE;
-
-    if (RegQueryValueExW(key, NVCS_REG_VALUE, NULL, &type, NULL, &cb)
-            != ERROR_SUCCESS || type != REG_SZ) {
-        RegCloseKey(key);
-        return FALSE;
-    }
-    json = (wchar_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cb + sizeof(wchar_t));
-    if (!json) { RegCloseKey(key); return FALSE; }
-
-    if (RegQueryValueExW(key, NVCS_REG_VALUE, NULL, &type, (BYTE *)json, &cb)
-            != ERROR_SUCCESS) {
-        HeapFree(GetProcessHeap(), 0, json);
-        RegCloseKey(key);
-        return FALSE;
-    }
-    RegCloseKey(key);
+    json = tw_read_json();
+    if (!json) return FALSE;
 
     for (i = 0; i < n; i++) {
         wchar_t got[256], want[256];
