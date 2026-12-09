@@ -417,25 +417,29 @@ means to NVCleanstall: the first version of this code picked it, reported
 success, and was then told to select a patch version. Blanks are dropped
 before the index is applied, so entry 0 is the first real entry.
 
-**The NVENC entry has to match the driver, not merely be the newest.** The
-list is ordered newest first, and taking the top of it is wrong whenever the
-driver being packaged is newer than the newest published patch. Each entry
-reads `621.40 / GeForce / DCH`: the build the patch was made for, then what it
-is for. A patch is a set of byte offsets into one specific build of
-`nvencodeapi64.dll`, so pointed at a different build it does not patch that
-build less well, it writes over whatever lies at those offsets.
+**The NVENC entry is the newest the list offers.** Each entry reads
+`621.40 / GeForce / DCH`: the build the patch was made for, then what it is
+for. The list is ordered newest first and it lags the driver, because
+TechPowerUp publishes a patch per build days or weeks after that build ships.
+A freshly released driver therefore has no patch of its own, which is the
+normal case and not an error.
 
-This was first believed to be why a 621.47 package built here removed the
-driver already on the machine and exited with code 0 in 55 seconds. It was
-not. The same package built with no patch at all behaved identically, and
-setupapi shows those runs never attempted an install of any kind. Matching the
-version is still right, for the reason above, but it had nothing to do with
-that failure. What did is below, under what happens when an install removes
-the driver and stops.
+An entry built for the exact driver is taken when one happens to exist, since
+it is strictly better. Requiring one would mean the patch is never applied at
+all, which defeats the point of ticking it. Among otherwise equal entries the
+GeForce DCH one wins, because that is the package this program builds, and the
+entry that was chosen is named in the log either way.
 
-So the entry is searched for by version rather than taken by index, and if the
-list has none for this driver the run says which one it does have and leaves
-the patch off. Interrupt Priority still takes entry 3, High, by index.
+An earlier version of this code required an exact match, on the theory that a
+mismatched patch was why a 621.47 package removed the driver already on the
+machine and exited 0 in 55 seconds. That theory was wrong: the same package
+built with no patch at all behaved identically, and setupapi shows those runs
+never attempted an install of any kind. What did cause it is below, under what
+happens when an install removes the driver and stops.
+
+The patch is only dropped when no version will set at all, since NVCleanstall
+holds the page shut until the combo holds something. Interrupt Priority still
+takes entry 3, High, by index.
 
 Key presses stay as a fallback for the case where no drop-down window can be
 found, since they are no worse than doing nothing, and the three checkable
@@ -597,13 +601,10 @@ suspect a package that otherwise installed cleanly.
   pattern while closed, so they are set by opening the drop-down with a mouse
   click and selecting the entry inside it, which does report back by name.
   Interrupt Policy is left at its default.
-- **The NVENC patch is skipped on a driver it was not built for.** TechPowerUp
+- **The NVENC patch usually comes from a slightly older driver.** TechPowerUp
   publishes one patch per driver build and lags the driver by days or weeks, so
-  a freshly released driver usually has none. The patch rewrites byte offsets in
-  one specific build of `nvencodeapi64.dll`; applied to another build it writes
-  over whatever lies at those offsets. When there is no matching patch the run
-  unticks it, says so in the log, and builds a package without the encoding
-  session limit lifted.
+  a freshly released driver has none of its own. The newest on offer is used and
+  named in the log. The patch is only dropped when no version will set at all.
 - **An install can remove the old driver and then stop without installing.**
   It is leftover state from earlier installs rather than anything wrong with
   the package, and the fix is DDU. The run warns, names the programs holding

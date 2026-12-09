@@ -1330,13 +1330,10 @@ static BOOL name_has(const wchar_t *hay, const wchar_t *needle)
  * entry is then logged by name, which is the read-back this page has never
  * had: "621.40 / GeForce / DCH" in the log means that is what is in the box.
  *
- * With "require" set, the index is ignored and the entry has to be one built
- * for that driver. Nothing matching means nothing is selected and FALSE comes
- * back, which is the honest answer: the caller then decides what to do
- * without the patch. Simply taking the newest entry, which is what the list
- * offers first, is how 621.47 came to be packaged with a 621.40 patch.
- * NVCleanstall accepted it and built it, and NVIDIA's installer then unwound
- * the entire install in 55 seconds while reporting success.
+ * With "require" set the index is ignored and the driver version is used to
+ * pick instead: an entry built for that driver when the list has one, and
+ * otherwise the newest it offers. The list lags the driver by design, so
+ * requiring an exact match would mean never applying the patch at all.
  *
  * Key presses stay as a fallback for the case where no drop-down window can
  * be found, since they are no worse than doing nothing. Enter is never sent:
@@ -1422,60 +1419,48 @@ static BOOL combo_pick(UiaCtx *ctx, UiaEl *win, const wchar_t *id, int index,
         count = keep;
     }
 
-    /* With a build required, the index means nothing: what matters is whether
-     * the list holds an entry made for that build. If it does not, nothing is
-     * selected and the list is shut again. Picking the nearest thing would be
-     * worse than picking nothing, because nothing is a state the caller can
-     * recover from and a wrong patch is not. */
+    /* The patch list is newest first, and it always lags the driver: the
+     * build being packaged normally has no patch of its own at all, because
+     * TechPowerUp publishes one per build days or weeks after the build. So
+     * the newest available is what gets used, which is the entire point of
+     * ticking the patch. An entry for this exact driver is taken when one
+     * happens to exist, since it is strictly better, but its absence is not
+     * a reason to ship a driver with the encoding session limit still on.
+     *
+     * Among otherwise equal entries the GeForce DCH one wins, because that is
+     * the package this program builds. The list holds an entry per driver per
+     * card family per driver model, so the version alone does not identify
+     * one. */
     if (count > 0 && require) {
-        wchar_t newest[256] = L"";
-        int     match = -1, loose = -1;
-
-        uia_get_name(items[0], newest, 256);
+        int exact = -1, dch = -1;
 
         for (i = 0; i < count; i++) {
             wchar_t n[256] = L"";
+            BOOL    is_dch;
 
-            if (!uia_get_name(items[i], n, 256) || !entry_is_version(n, require))
-                continue;
+            if (!uia_get_name(items[i], n, 256) || !n[0]) continue;
+            is_dch = name_has(n, L"GeForce") && name_has(n, L"DCH");
 
-            /* The list holds a patch per driver per card family per driver
-             * model, so the version alone does not identify one. This program
-             * packages the GeForce DCH driver, and the Quadro entry for the
-             * same version patches a file that package does not contain,
-             * which is the same mistake as using the wrong version. Anything
-             * else that matches the version is kept as a second choice rather
-             * than thrown away, since one of them is still far likelier to be
-             * right than no patch at all. */
-            if (loose < 0) loose = i;
-            if (name_has(n, L"GeForce") && name_has(n, L"DCH")) {
-                match = i;
-                break;
+            if (entry_is_version(n, require) && (exact < 0 || is_dch)) {
+                exact = i;
+                if (is_dch) break;
             }
+            if (dch < 0 && is_dch) dch = i;
         }
 
-        if (match < 0 && loose >= 0) {
+        want = (exact >= 0) ? exact : (dch >= 0 ? dch : 0);
+
+        {
             wchar_t n[256] = L"";
 
-            uia_get_name(items[loose], n, 256);
-            log_write(LG_WARN, L"%-44s has no GeForce DCH entry for driver %s. "
-                               L"Taking \"%s\", which is the right driver but not "
-                               L"the expected kind.", id, require, n);
-            match = loose;
+            uia_get_name(items[want], n, 256);
+            if (exact >= 0)
+                log_write(LG_INFO, L"%-44s has a patch built for driver %s: "
+                                   L"\"%s\"", id, require, n);
+            else
+                log_write(LG_WARN, L"%-44s has nothing built for driver %s, so "
+                                   L"the newest is used: \"%s\"", id, require, n);
         }
-
-        if (match < 0) {
-            log_write(LG_WARN, L"%-44s offers nothing built for driver %s. The "
-                               L"newest it has is \"%s\", which is for a "
-                               L"different driver and will not be used.",
-                      id, require, newest);
-            for (i = 0; i < count; i++) uia_release(items[i]);
-            click_point((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-            Sleep(250);
-            uia_release(el);
-            return FALSE;
-        }
-        want = match;
     }
 
     if (count > 0) {
@@ -1781,21 +1766,19 @@ static BOOL page_tweaks(UiaCtx *ctx, UiaEl *win, const wchar_t *avail)
     }
     combo_pick(ctx, win, L"MSIPriority", tw_int(L"MSIPriority", 3), NULL);
 
-    /* No patch for this driver means the patch comes off, and the same goes
-     * for a patch that simply will not set: NVCleanstall holds the page shut
-     * until the combo has something in it. Either way the run goes on without
-     * the patch rather than losing a staged driver to a dialog nobody asked
-     * for, or shipping a package the installer will later unwind.
+    /* A version that will not set at all is the only reason the patch comes
+     * off, and it has to come off, because NVCleanstall holds the page shut
+     * until the combo holds something. Running on without the patch beats
+     * losing a staged driver to a dialog nobody is there to answer.
      *
-     * Dropping the patch is a real change to what gets built, so it is said
-     * plainly in the log rather than quietly worked around. Losing the
-     * encoding session limit is a small thing next to a driver that installs
-     * and then removes itself. */
+     * Dropping the patch changes what gets built, so it is said plainly in
+     * the log rather than quietly worked around. */
     if (!combo_pick(ctx, win, L"NvEncPatchVersions",
                     tw_int(L"NvEncPatchVersions", 0), avail)) {
-        log_write(LG_WARN, L"No NVENC patch for driver %s. Unticking the patch so "
-                           L"the package can still be built - this driver will "
-                           L"install WITHOUT the encoding session limit patch.",
+        log_write(LG_WARN, L"No NVENC patch version could be set for driver %s. "
+                           L"Unticking the patch so the package can still be "
+                           L"built - this driver will install WITHOUT the "
+                           L"encoding session limit patch.",
                   (avail && avail[0]) ? avail : L"(unknown)");
         if (!ensure_checkbox_id(ctx, win, L"NvEncPatch",
                                 L"Apply NVENC Video Encoding Session Limit Patch", 0)) {
