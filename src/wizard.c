@@ -3,6 +3,7 @@
 #include "common.h"
 #include <shlobj.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 
 /* Defined locally rather than taken from libuuid, so the link is identical
@@ -216,6 +217,223 @@ BOOL proc_run(const wchar_t *exe, const wchar_t *args, BOOL show_console,
     if (out_proc) *out_proc = pi.hProcess;
     else CloseHandle(pi.hProcess);
     return TRUE;
+}
+
+/* ====================================================================
+ *  Driver installer
+ * ==================================================================== */
+
+/* The repacked installer asks a question before it does anything.
+ *
+ * NVCleanstall's SFX puts up a plain Yes/No box titled after the driver,
+ * reading "Do you want to install the NVIDIA 621.47 graphics drivers?", and
+ * then waits. Nothing in this program ever answered it. Every install this
+ * tool has completed was finished by a person who happened to be watching
+ * and pressed the button themselves, which is not automation, it is luck.
+ *
+ * On 8 Dec 2026 nobody was watching. The installer sat for a full hour with
+ * 0.046 seconds of CPU time to its name and the run was recorded as a
+ * timeout, against a process that had never been asked to begin. A real
+ * install burns tens of seconds of CPU in its first minute, so the two are
+ * not hard to tell apart once you think to look.
+ */
+
+#define T_PROMPT_MS    300000     /* how long to wait for the confirm box */
+#define T_INSTALL_BEAT 60000      /* how often a running install says so */
+
+static BOOL name_has(const wchar_t *hay, const wchar_t *needle);
+
+typedef struct { wchar_t *buf; int cch; int len; } DlgText;
+
+static BOOL CALLBACK dlg_text_cb(HWND child, LPARAM lp)
+{
+    DlgText *t = (DlgText *)lp;
+    wchar_t  cls[32] = L"", txt[256] = L"";
+    int      n;
+
+    GetClassNameW(child, cls, 32);
+    if (_wcsicmp(cls, L"Static") != 0) return TRUE;
+    if (GetWindowTextW(child, txt, 256) <= 0) return TRUE;
+    if (t->len >= t->cch - 2) return FALSE;
+
+    n = _snwprintf(t->buf + t->len, t->cch - t->len - 1, L"%s%s",
+                   t->len ? L" " : L"", txt);
+    if (n > 0) t->len += n;
+    t->buf[t->cch - 1] = L'\0';
+    return TRUE;
+}
+
+/* Everything the dialog is actually saying, joined into one line. The box
+ * has no useful title of its own, so the static text is the only way to
+ * know what is being agreed to. */
+static void dlg_static_text(HWND dlg, wchar_t *out, int cch)
+{
+    DlgText t;
+
+    out[0] = L'\0';
+    t.buf = out; t.cch = cch; t.len = 0;
+    EnumChildWindows(dlg, dlg_text_cb, (LPARAM)&t);
+}
+
+/* Answer the installer's "do you want to install" box, and only that one.
+ *
+ * The test is deliberately narrow. A Yes button is not by itself a reason to
+ * press anything: "restart your computer now?" has one too, and this program
+ * has no business rebooting a machine on its own initiative. So the box has
+ * to belong to the installer, it has to carry an enabled Yes, and what it
+ * says has to be about installing. Anything else is named in the log once
+ * and left alone, which at least means a stalled run says what it is stalled
+ * on instead of counting down an hour in silence.
+ *
+ * Returns 1 if it was answered, -1 if a dialog is up that will not be
+ * answered, 0 if there is no dialog at all. */
+static int install_answer_prompt(DWORD pid, wchar_t *seen, int seen_cch)
+{
+    HWND    dlg = NULL, yes;
+    wchar_t title[256] = L"", text[512] = L"";
+
+    if (!proc_dialog_window(pid, &dlg) || !dlg) return 0;
+
+    GetWindowTextW(dlg, title, 256);
+    dlg_static_text(dlg, text, 512);
+
+    yes = GetDlgItem(dlg, IDYES);
+    if (!yes || !IsWindowVisible(yes) || !IsWindowEnabled(yes) ||
+        !name_has(text, L"install")) {
+        if (_wcsicmp(seen, title) != 0) {
+            _snwprintf(seen, seen_cch, L"%s", title);
+            seen[seen_cch - 1] = L'\0';
+            log_write(LG_WARN, L"The installer is waiting on a dialog this "
+                               L"program will not answer by itself: \"%s\" - %s",
+                      title, text[0] ? text : L"(no text)");
+        }
+        return -1;
+    }
+
+    log_write(LG_INFO, L"Installer asks: %s", text);
+
+    /* A synthesised click lands on whatever is in front, so put the box
+     * there first. BM_CLICK rather than WM_COMMAND to the dialog, because it
+     * runs the button's own handler, which is what a real press does. */
+    SetForegroundWindow(dlg);
+    Sleep(200);
+    SendMessageW(yes, BM_CLICK, 0, 0);
+
+    log_write(LG_OK, L"Answered Yes. Unanswered, this box stops the installer "
+                     L"before it touches anything and the run times out having "
+                     L"installed nothing.");
+    return 1;
+}
+
+/* Run a driver installer to completion, answering its confirmation box.
+ *
+ * Used for both the package this run built and the fallback package, since
+ * they are made the same way and ask the same question. */
+static BOOL install_run(const wchar_t *exe, DWORD timeout_ms, DWORD *out_exit)
+{
+    HANDLE  hproc = NULL;
+    DWORD   pid, waited = 0, beat = 0;
+    BOOL    answered = FALSE, no_prompt = FALSE;
+    wchar_t seen[256] = L"";
+
+    if (!proc_run(exe, NULL, FALSE, 0, NULL, &hproc)) return FALSE;
+
+    pid = GetProcessId(hproc);
+
+    for (;;) {
+        if (WaitForSingleObject(hproc, 1000) == WAIT_OBJECT_0) {
+            if (out_exit) GetExitCodeProcess(hproc, out_exit);
+            CloseHandle(hproc);
+            return TRUE;
+        }
+        waited += 1000;
+        beat   += 1000;
+
+        if (!answered) {
+            if (install_answer_prompt(pid, seen, 256) == 1) {
+                answered = TRUE;
+            } else if (!no_prompt && waited >= T_PROMPT_MS) {
+                log_write(LG_WARN, L"No confirmation box in %lu minutes. Carrying "
+                                   L"on in case this package does not ask one.",
+                          T_PROMPT_MS / 60000);
+                no_prompt = TRUE;
+            }
+        }
+
+        if (beat >= T_INSTALL_BEAT) {
+            beat = 0;
+            log_write(LG_INFO, L"Installing, %lu min elapsed", waited / 60000);
+        }
+
+        if (waited >= timeout_ms) {
+            log_write(LG_FAIL, L"Timed out after %lu ms waiting for %s",
+                      timeout_ms, exe);
+            CloseHandle(hproc);
+            return FALSE;
+        }
+    }
+}
+
+/* Programs that had NVIDIA driver files open during the failures of
+ * 8 Dec 2026.
+ *
+ * setupapi.dev.log names whatever holds a driver DLL when the old driver is
+ * torn down. Across those teardowns it listed SignalRGB, Discord and MSI
+ * Afterburner, each leaving files marked "Delete pending", which means they
+ * are not really gone until a reboot. That is the usual reason a driver
+ * install removes what was there and then stops, and it is why every guide
+ * tells you to close these first.
+ *
+ * This warns and does not block. Whether closing Discord is worth it to
+ * install a driver is the user's call, and dwm.exe was on the same list and
+ * cannot be closed at all. */
+static const wchar_t *k_file_holders[] = {
+    L"SignalRgb.exe",
+    L"Discord.exe",
+    L"MSIAfterburner.exe",
+    L"RTSS.exe",
+    L"RTSSHooksLoader64.exe",
+    L"EVGAPrecisionX1.exe",
+    L"obs64.exe",
+    L"NVIDIA Share.exe",
+};
+
+static void warn_file_holders(void)
+{
+    HANDLE          snap;
+    PROCESSENTRY32W pe;
+    wchar_t         found[512] = L"";
+    const size_t    n = sizeof(k_file_holders) / sizeof(k_file_holders[0]);
+
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            size_t i, len;
+
+            for (i = 0; i < n; i++) {
+                if (_wcsicmp(pe.szExeFile, k_file_holders[i]) != 0) continue;
+                if (name_has(found, pe.szExeFile)) break;  /* one mention each */
+                len = wcslen(found);
+                if (len >= 460) break;
+                _snwprintf(found + len, 512 - len, L"%s%s",
+                           len ? L", " : L"", pe.szExeFile);
+                found[511] = L'\0';
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+
+    if (!found[0]) return;
+
+    log_write(LG_WARN, L"Running now, and known to hold NVIDIA driver files "
+                       L"open: %s", found);
+    log_write(LG_WARN, L"Anything they hold cannot be deleted until a reboot. "
+                       L"If this install removes the old driver and then stops, "
+                       L"close them and try again.");
 }
 
 /* NVCleanstall is adopted into a job that dies with this process. Quitting
@@ -717,22 +935,86 @@ static HWND modal_window(void)
     return s.found;
 }
 
-/* One key press into whatever has focus.
+/* Key presses into whatever has focus, one after another.
  *
  * Safe to call inside input_guard: BlockInput stops physical input, but
  * SendInput from the thread that called it is still delivered, and every
- * caller here runs on that thread. */
-static void send_key(WORD vk)
+ * caller here runs on that thread. A refusal is logged rather than swallowed,
+ * because the combos it drives cannot be read back and a silent refusal there
+ * looks exactly like a control that ignored the key.
+ *
+ * The gap between presses is there because the only caller is driving a combo
+ * box. Every press moves a selection and WPF raises an event for it. */
+static BOOL send_key(WORD vk, int times)
 {
     INPUT in[2];
+    int   i;
 
     ZeroMemory(in, sizeof(in));
-    in[0].type     = INPUT_KEYBOARD;
-    in[0].ki.wVk   = vk;
-    in[1].type     = INPUT_KEYBOARD;
-    in[1].ki.wVk   = vk;
+    in[0].type       = INPUT_KEYBOARD;
+    in[0].ki.wVk     = vk;
+    in[1].type       = INPUT_KEYBOARD;
+    in[1].ki.wVk     = vk;
     in[1].ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(2, in, sizeof(INPUT));
+
+    for (i = 0; i < times; i++) {
+        if (SendInput(2, in, sizeof(INPUT)) != 2) {
+            log_write(LG_WARN, L"Windows refused the key press after %d of %d (%lu)",
+                      i, times, GetLastError());
+            return FALSE;
+        }
+        Sleep(120);
+    }
+    return TRUE;
+}
+
+/* A real mouse click at a point on screen.
+ *
+ * Everything else in this program drives a control through its UI Automation
+ * provider. The combos on the tweak page are the one place that cannot be
+ * done: they expose no pattern to open them with, so the drop-down has to be
+ * opened the way a person opens it.
+ *
+ * Absolute coordinates are normalised across the whole virtual desktop, which
+ * is why the metrics below are the virtual ones rather than the primary
+ * monitor's; the manifest asks for PerMonitorV2, so the rectangles UI
+ * Automation reports are in the same pixels these are. The cursor goes back
+ * where it was afterwards, because the pointer belongs to whoever is sitting
+ * in front of the machine.
+ *
+ * Safe inside input_guard for the same reason send_key is: BlockInput stops
+ * physical input, not SendInput from the thread that called it. */
+static BOOL click_point(int x, int y)
+{
+    INPUT in[3];
+    POINT save;
+    int   vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int   vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int   vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int   vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    BOOL  ok;
+
+    if (vw < 2 || vh < 2) return FALSE;
+    if (!GetCursorPos(&save)) { save.x = x; save.y = y; }
+
+    ZeroMemory(in, sizeof(in));
+    in[0].type       = INPUT_MOUSE;
+    in[0].mi.dx      = (LONG)(((double)(x - vx) * 65535.0) / (double)(vw - 1));
+    in[0].mi.dy      = (LONG)(((double)(y - vy) * 65535.0) / (double)(vh - 1));
+    in[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE |
+                       MOUSEEVENTF_VIRTUALDESK;
+    in[1].type       = INPUT_MOUSE;
+    in[1].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    in[2].type       = INPUT_MOUSE;
+    in[2].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+
+    ok = SendInput(3, in, sizeof(INPUT)) == 3;
+    if (!ok)
+        log_write(LG_WARN, L"Windows refused the mouse click at %d,%d (%lu)",
+                  x, y, GetLastError());
+    Sleep(80);
+    SetCursorPos(save.x, save.y);
+    return ok;
 }
 
 static BOOL wait_page(UiaCtx *ctx, UiaEl *win, const wchar_t *header,
@@ -893,28 +1175,183 @@ static BOOL ensure_checkbox_id(UiaCtx *ctx, UiaEl *win, const wchar_t *id,
     return TRUE;
 }
 
-/* Move a combo to the entry at the given index.
+/* How many quarter-seconds to wait for a drop-down to finish opening. */
+#define DROPDOWN_TRIES 10
+
+/* Enough for the NVENC patch list, which runs to dozens of driver builds. */
+#define COMBO_MAX_ITEMS 192
+
+/* Candidate windows for an open combo drop-down.
  *
- * These combos expose no UI Automation patterns at all, so Select, Value and
- * ExpandCollapse are all unavailable and the usual set-then-read-back cannot
- * be done here. Focus plus key presses is the one route left: a WPF ComboBox
- * responds to Home and to the arrow keys whether or not the list is open.
+ * A drop-down is a window of its own rather than a part of the wizard, so a
+ * search rooted at the wizard never finds its entries. Unlike the dialog
+ * search above this one does not look at the title: a drop-down has none. */
+typedef struct { DWORD pid; HWND skip; HWND list[8]; int n; } PopupList;
+
+static BOOL CALLBACK enum_dropdown_cb(HWND h, LPARAM lp)
+{
+    PopupList *s = (PopupList *)lp;
+    DWORD      pid = 0;
+
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != s->pid || h == s->skip) return TRUE;
+    if (!IsWindowVisible(h))           return TRUE;
+    s->list[s->n++] = h;
+    return s->n < (int)(sizeof(s->list) / sizeof(s->list[0]));
+}
+
+/* The entries of a drop-down that has just been opened.
  *
- * Home first, then one Down per step. Down alone would be wrong: it moves
- * relative to whatever is selected already, so it only lands where intended
- * when the combo starts empty. Home makes the position absolute, so the
- * sequence puts the same entry in the box however many times it runs.
+ * Returns how many were stored; the caller releases each one. Only the
+ * process's other visible windows are searched, never the wizard itself: the
+ * tweak page has list items of its own and picking one of those by mistake
+ * would be worse than failing. When nothing is found the windows that were
+ * looked at are logged with their class names, so the next run says what the
+ * drop-down actually is rather than leaving it to be guessed at again. */
+static int dropdown_items(UiaCtx *ctx, const wchar_t *id, UiaEl **out, int max,
+                          BOOL explain)
+{
+    PopupList s;
+    int       i;
+
+    s.pid  = g_nvcs_pid;
+    s.skip = g_nvcs_hwnd;
+    s.n    = 0;
+    if (!g_nvcs_pid) return 0;
+    EnumWindows(enum_dropdown_cb, (LPARAM)&s);
+
+    for (i = 0; i < s.n; i++) {
+        UiaEl *root = uia_from_hwnd(ctx, s.list[i]);
+        int    n;
+
+        if (!root) continue;
+        n = uia_find_all_of_type(ctx, root, CT_LISTITEM, out, max);
+        uia_release(root);
+        if (n > 0) return n;
+    }
+
+    if (!explain) return 0;
+
+    log_write(LG_WARN, L"No drop-down appeared for \"%s\"; NVCleanstall has %d "
+                       L"other visible window(s)", id, s.n);
+    for (i = 0; i < s.n; i++) {
+        wchar_t cls[64] = L"";
+        RECT    r = { 0, 0, 0, 0 };
+
+        GetClassNameW(s.list[i], cls, 64);
+        GetWindowRect(s.list[i], &r);
+        log_write(LG_INFO, L"    window class \"%s\" at %ld,%ld %ldx%ld",
+                  cls, r.left, r.top, r.right - r.left, r.bottom - r.top);
+    }
+    return 0;
+}
+
+/* Which entry was actually selected, in NVCleanstall's own numbering.
  *
- * A combo with fewer entries than the index asked for stops at its last one
- * rather than wrapping, which is why nothing here treats a short list as an
- * error - it cannot see the list at all. tweaks_read_back checks afterwards
- * against what NVCleanstall writes to its own settings. */
-static BOOL combo_pick(UiaCtx *ctx, UiaEl *win, const wchar_t *id, int index)
+ * NVCleanstall counts the blank entry its NVENC list opens with, so the entry
+ * this program calls 0 is the one it saves as 1. Comparing its saved settings
+ * against the manifest would report that difference as a failed selection, so
+ * what gets compared is the position of the entry that was chosen. */
+typedef struct { const wchar_t *id; int raw; } ComboChoice;
+
+static ComboChoice g_combo_choice[] = {
+    { L"MSIPriority",        -1 },
+    { L"NvEncPatchVersions", -1 },
+};
+
+static void combo_remember(const wchar_t *id, int raw)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof(g_combo_choice) / sizeof(g_combo_choice[0]); i++)
+        if (wcscmp(g_combo_choice[i].id, id) == 0)
+            g_combo_choice[i].raw = raw;
+}
+
+static int combo_chosen(const wchar_t *id)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof(g_combo_choice) / sizeof(g_combo_choice[0]); i++)
+        if (wcscmp(g_combo_choice[i].id, id) == 0)
+            return g_combo_choice[i].raw;
+    return -1;
+}
+
+/* Does this drop-down entry belong to this driver build?
+ *
+ * The NVENC entries read "621.40 / GeForce / DCH": the build the patch was
+ * made for, then what it is for. Only the build matters here, and it has to
+ * match exactly. A patch is a list of byte offsets into one specific
+ * nvencodeapi64.dll. Pointed at a different build it does not do a worse job
+ * of patching that build, it writes over whatever happens to lie at those
+ * offsets, which is how a package that looked fine came to be rolled straight
+ * back out by the installer.
+ *
+ * The length check stops "621.4" from matching "621.40 / GeForce / DCH". */
+static BOOL entry_is_version(const wchar_t *name, const wchar_t *version)
+{
+    size_t n;
+
+    if (!name || !version || !version[0]) return FALSE;
+    n = wcslen(version);
+    if (_wcsnicmp(name, version, n) != 0) return FALSE;
+    return name[n] == L'\0' || name[n] == L' ' || name[n] == L'\t';
+}
+
+/* Case-insensitive substring, which the C library does not provide for wide
+ * strings. Only used on drop-down entry names, which are short. */
+static BOOL name_has(const wchar_t *hay, const wchar_t *needle)
+{
+    size_t n = wcslen(needle);
+
+    if (!hay || !n) return FALSE;
+    for (; *hay; hay++)
+        if (_wcsnicmp(hay, needle, n) == 0) return TRUE;
+    return FALSE;
+}
+
+/* Move a combo to the entry at the given index, or to one for a given build.
+ *
+ * These combos expose no UI Automation pattern at all: no Selection, no
+ * Value, no ExpandCollapse, not even LegacyIAccessible. Three releases drove
+ * them by focusing the control and sending key presses, and the logs say that
+ * never once worked. The runs that looked like successes were NVCleanstall
+ * selecting an entry itself, which it does when the driver being packaged has
+ * a patch of its own build number. The first driver to arrive with no exact
+ * match in the list left the combo empty, and NVCleanstall then refused to
+ * leave the page.
+ *
+ * So this does what a person does. It clicks the control to open the
+ * drop-down, reads the entries out of the window that appears - they exist as
+ * elements only while the list is down, which is why every dump of a closed
+ * combo showed a control with no children - and selects the one asked for
+ * through its own SelectionItem pattern, falling back to clicking it. The
+ * entry is then logged by name, which is the read-back this page has never
+ * had: "621.40 / GeForce / DCH" in the log means that is what is in the box.
+ *
+ * With "require" set, the index is ignored and the entry has to be one built
+ * for that driver. Nothing matching means nothing is selected and FALSE comes
+ * back, which is the honest answer: the caller then decides what to do
+ * without the patch. Simply taking the newest entry, which is what the list
+ * offers first, is how 621.47 came to be packaged with a 621.40 patch.
+ * NVCleanstall accepted it and built it, and NVIDIA's installer then unwound
+ * the entire install in 55 seconds while reporting success.
+ *
+ * Key presses stay as a fallback for the case where no drop-down window can
+ * be found, since they are no worse than doing nothing. Enter is never sent:
+ * on a wizard page it can reach the default button and move the page on. */
+static BOOL combo_pick(UiaCtx *ctx, UiaEl *win, const wchar_t *id, int index,
+                       const wchar_t *require)
 {
     UiaEl  *el = uia_find_by_id(ctx, win, id);
-    wchar_t name[256] = L"";
-    BOOL    enabled = TRUE;
-    int     i;
+    UiaEl  *items[COMBO_MAX_ITEMS];
+    int     raw[COMBO_MAX_ITEMS];
+    wchar_t name[256]    = L"";
+    wchar_t focused[128] = L"";
+    RECT    r;
+    int     count = 0, want = index, i;
+    BOOL    picked = FALSE, enabled = TRUE, capped = FALSE;
 
     if (!el) {
         log_write(LG_WARN, L"Combo \"%s\" not found", id);
@@ -928,53 +1365,227 @@ static BOOL combo_pick(UiaCtx *ctx, UiaEl *win, const wchar_t *id, int index)
         return FALSE;
     }
 
+    /* A synthesised click goes to the window in front, as a key press does. */
+    if (g_nvcs_hwnd && GetForegroundWindow() != g_nvcs_hwnd) {
+        SetForegroundWindow(g_nvcs_hwnd);
+        Sleep(250);
+        if (GetForegroundWindow() != g_nvcs_hwnd)
+            log_write(LG_WARN, L"NVCleanstall is not the window in front, so the "
+                               L"input meant for \"%s\" may land in another "
+                               L"program", id);
+    }
+
+    if (!uia_get_rect(el, &r)) {
+        log_write(LG_WARN, L"Combo \"%s\" has no place on screen - left at "
+                           L"default", id);
+        uia_release(el);
+        return FALSE;
+    }
+
+    /* The list is waited for rather than assumed to be up after a fixed pause:
+     * a drop-down animates open, and how long that takes is not ours to
+     * predict. The last attempt is the one that reports what it saw. */
+    click_point((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    for (i = 0; i < DROPDOWN_TRIES && count <= 0; i++) {
+        Sleep(250);
+        count = dropdown_items(ctx, id, items, COMBO_MAX_ITEMS,
+                               i == DROPDOWN_TRIES - 1);
+    }
+
+    /* A list that fills the array was probably cut short by it. Only the top
+     * of the list is ever picked from, so this changes nothing about what is
+     * selected, but a total that is really a limit should not be logged as
+     * though it were a count. */
+    capped = (count >= COMBO_MAX_ITEMS);
+
+    /* The NVENC list opens with a nameless entry above the real ones, and
+     * selecting it is what "no version chosen" means to NVCleanstall: the
+     * first run of this code picked it, reported success, and was then told
+     * to select a patch version. A blank is not something a person would pick
+     * out of a list, so it is not something an index should land on either. */
+    if (count > 0) {
+        int keep = 0;
+
+        for (i = 0; i < count; i++) {
+            wchar_t n[256] = L"";
+
+            if (uia_get_name(items[i], n, 256) && n[0]) {
+                raw[keep]     = i;
+                items[keep++] = items[i];
+            } else {
+                uia_release(items[i]);
+            }
+        }
+        if (keep != count)
+            log_write(LG_INFO, L"%-44s %d of %d entries are blank and are not "
+                               L"counted", id, count - keep, count);
+        count = keep;
+    }
+
+    /* With a build required, the index means nothing: what matters is whether
+     * the list holds an entry made for that build. If it does not, nothing is
+     * selected and the list is shut again. Picking the nearest thing would be
+     * worse than picking nothing, because nothing is a state the caller can
+     * recover from and a wrong patch is not. */
+    if (count > 0 && require) {
+        wchar_t newest[256] = L"";
+        int     match = -1, loose = -1;
+
+        uia_get_name(items[0], newest, 256);
+
+        for (i = 0; i < count; i++) {
+            wchar_t n[256] = L"";
+
+            if (!uia_get_name(items[i], n, 256) || !entry_is_version(n, require))
+                continue;
+
+            /* The list holds a patch per driver per card family per driver
+             * model, so the version alone does not identify one. This program
+             * packages the GeForce DCH driver, and the Quadro entry for the
+             * same version patches a file that package does not contain,
+             * which is the same mistake as using the wrong version. Anything
+             * else that matches the version is kept as a second choice rather
+             * than thrown away, since one of them is still far likelier to be
+             * right than no patch at all. */
+            if (loose < 0) loose = i;
+            if (name_has(n, L"GeForce") && name_has(n, L"DCH")) {
+                match = i;
+                break;
+            }
+        }
+
+        if (match < 0 && loose >= 0) {
+            wchar_t n[256] = L"";
+
+            uia_get_name(items[loose], n, 256);
+            log_write(LG_WARN, L"%-44s has no GeForce DCH entry for driver %s. "
+                               L"Taking \"%s\", which is the right driver but not "
+                               L"the expected kind.", id, require, n);
+            match = loose;
+        }
+
+        if (match < 0) {
+            log_write(LG_WARN, L"%-44s offers nothing built for driver %s. The "
+                               L"newest it has is \"%s\", which is for a "
+                               L"different driver and will not be used.",
+                      id, require, newest);
+            for (i = 0; i < count; i++) uia_release(items[i]);
+            click_point((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            Sleep(250);
+            uia_release(el);
+            return FALSE;
+        }
+        want = match;
+    }
+
+    if (count > 0) {
+        if (want < 0) want = 0;
+        if (want >= count) {
+            log_write(LG_WARN, L"%-44s entry %d was asked for but the list holds "
+                               L"%d - taking the last one", id, index, count);
+            want = count - 1;
+        }
+
+        uia_get_name(items[want], name, 256);
+        uia_scroll_into_view(items[want]);
+
+        picked = uia_select(items[want]);
+        if (!picked) {
+            RECT ir;
+            if (uia_get_rect(items[want], &ir))
+                picked = click_point((ir.left + ir.right) / 2,
+                                     (ir.top + ir.bottom) / 2);
+        }
+        Sleep(300);
+
+        for (i = 0; i < count; i++) uia_release(items[i]);
+    }
+
+    if (picked) {
+        combo_remember(id, raw[want]);
+        log_write(LG_OK, L"%-44s entry %d of %s%d: \"%s\"", id, want,
+                  capped ? L"at least " : L"", count, name);
+        uia_release(el);
+        return TRUE;
+    }
+
+    /* Either no drop-down was found or the entry refused to select. Click the
+     * control again so an open list is not left hanging over the page, then
+     * try the keys. */
+    click_point((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    Sleep(250);
+    log_write(LG_WARN, L"%-44s could not be set from its drop-down - trying key "
+                       L"presses, which have never been shown to move this "
+                       L"control", id);
+
     if (!uia_set_focus(el)) {
         log_write(LG_WARN, L"Could not focus \"%s\" - left at default", id);
         uia_release(el);
         return FALSE;
     }
     Sleep(250);
-    send_key(VK_HOME);
-    for (i = 0; i < index; i++) {
-        Sleep(120);
-        send_key(VK_DOWN);
-    }
+
+    /* SetFocus can report success without focus having moved. */
+    if (uia_focused_id(ctx, focused, 128) && _wcsicmp(focused, id) != 0)
+        log_write(LG_WARN, L"Keyboard focus is on \"%s\" rather than \"%s\" - the "
+                           L"presses will go to the wrong control", focused, id);
+
+    send_key(VK_HOME, 1);
+    send_key(VK_DOWN, index);
     Sleep(350);
 
-    if (uia_get_name(el, name, 256) && name[0])
-        log_write(LG_OK, L"%-44s entry %d (\"%s\")", id, index, name);
-    else
-        log_write(LG_OK, L"%-44s entry %d selected (no read-back available)", id, index);
-
     uia_release(el);
-    return TRUE;
+    return FALSE;
 }
 
-/* What NVCleanstall itself says the combos ended up on, once the wizard has
- * moved past the tweak page.
+/* What NVCleanstall itself says the combos ended up on, read once it has
+ * exited.
  *
- * NVCleanstall rewrites PreviousTweaks from its own UI, so this is as close
- * to a read-back as controls with no UI Automation patterns are going to get.
- * It only cuts one way. A number that differs from the manifest proves the
- * key presses did not land. A number that matches is consistent with success
- * but does not prove it, because tw_write_manifest put that same number there
- * before NVCleanstall started, and nothing here can tell an unchanged value
- * from a value NVCleanstall chose to write.
+ * NVCleanstall rewrites PreviousTweaks from its own UI as it shuts down, so
+ * this is as close to a read-back as controls with no UI Automation patterns
+ * are going to get, and it has to wait for the shutdown. 1.2.1 asked the
+ * moment the Finished page appeared, with NVCleanstall still running, which
+ * only read back the manifest this program had written before the run: it
+ * reported a match every time and proved nothing.
  *
- * A mismatch warns rather than fails. By this point the package is already
- * built or about to be, and the interrupt priority is still written to the
- * device key after the install, so a missed selection costs the baked-in
- * setting, not the run. */
-static void combo_read_back(void)
+ * What it compares against is the entry combo_pick actually selected, not the
+ * manifest. Those are not the same number: NVCleanstall counts the blank
+ * entry at the top of its NVENC list, so the entry chosen as 0 here is saved
+ * as 1 there, and comparing against the manifest reported that as a failure
+ * on a run that had plainly worked.
+ *
+ * A match still proves less than it looks wherever the chosen entry happens
+ * to equal what tw_write_manifest wrote before the run, since nothing here
+ * can tell an unchanged value from one NVCleanstall wrote itself. The checks
+ * that do carry weight are elsewhere: the entry name in the log, which comes
+ * from the control, and the wizard leaving the tweak page at all, which
+ * NVCleanstall only allows once a patch version is set.
+ *
+ * A mismatch warns rather than fails. By the time this runs the wizard has
+ * been let go of, and the interrupt priority is written to the device key
+ * after the install as well, so a missed selection costs the baked-in
+ * setting rather than the run. */
+static void combo_read_back(BOOL tweaks_set, BOOL exited)
 {
     static const wchar_t *const keys[] = { L"MSIPriority", L"NvEncPatchVersions" };
     size_t i;
 
+    if (!tweaks_set) return;
+    if (!exited) {
+        log_write(LG_WARN, L"NVCleanstall was terminated before it could save its "
+                           L"settings, so the combo selections cannot be read back");
+        return;
+    }
+
     for (i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-        int want = tw_int(keys[i], -1);
+        int want = combo_chosen(keys[i]);
         int got  = -1;
 
-        if (want < 0) continue;
+        if (want < 0) {
+            log_write(LG_WARN, L"%-44s was never set, so there is nothing to "
+                               L"read back", keys[i]);
+            continue;
+        }
         if (!tw_read_int(keys[i], &got)) {
             log_write(LG_WARN, L"Could not read \"%s\" back from NVCleanstall's "
                                L"settings", keys[i]);
@@ -983,8 +1594,8 @@ static void combo_read_back(void)
         if (got == want)
             log_write(LG_OK, L"%-44s reads back as %d", keys[i], got);
         else
-            log_write(LG_WARN, L"%-44s reads back as %d, expected %d - the key "
-                               L"presses did not land", keys[i], got, want);
+            log_write(LG_WARN, L"%-44s reads back as %d, but entry %d was the one "
+                               L"selected", keys[i], got, want);
     }
 }
 
@@ -1107,7 +1718,7 @@ static BOOL page_components(UiaCtx *ctx, UiaEl *win)
  *  Page 3 - tweaks
  * ==================================================================== */
 
-static BOOL page_tweaks(UiaCtx *ctx, UiaEl *win)
+static BOOL page_tweaks(UiaCtx *ctx, UiaEl *win, const wchar_t *avail)
 {
     size_t n, i;
     const Tweak *m = tw_manifest(&n);
@@ -1135,24 +1746,22 @@ static BOOL page_tweaks(UiaCtx *ctx, UiaEl *win)
         return FALSE;
     }
 
-    /* The Interrupt Policy/Priority and NVENC-target combos are ComboBox
-     * controls that expose NO UI Automation patterns and no children. Dumping
-     * one reads:
+    /* The Interrupt Policy/Priority and NVENC-target combos expose no UI
+     * Automation pattern and, while closed, no children either. A dump reads:
      *
      *     MSIPriority: type=50003 enabled=yes patterns=none 0 descendant(s)
      *
-     * so there is no route to read or drive them - not ExpandCollapse, not
-     * Selection, not Value, not LegacyIAccessible, and type-ahead cannot be
-     * confirmed. The interrupt priority is instead written straight to the
-     * device key after the install, where it can be verified; see
-     * nv_set_interrupt_priority, and the two MSI combos are left alone here.
+     * which for three releases was read as "nothing can drive this". It only
+     * means nothing can drive it while it is shut. combo_pick opens the list
+     * first, and the entries inside it are ordinary selectable elements.
      *
-     * NvEncPatchVersions has no such escape hatch. The patch rewrites a driver
-     * DLL while NVCleanstall builds the package, so there is no "afterwards"
-     * to fix it up in - it is chosen on this page or not at all. It is also
-     * not optional: with the patch ticked and no version chosen, Next does
-     * nothing but raise a dialog. The list is ordered newest first, so its
-     * first entry is the latest version.
+     * NvEncPatchVersions is the one that cannot be left: the patch rewrites a
+     * driver DLL while NVCleanstall builds the package, so there is no
+     * afterwards to fix it up in, and with the patch ticked and no version
+     * chosen Next does nothing but raise a dialog. The entry has to be the
+     * one built for the driver being packaged, which is not always on offer:
+     * TechPowerUp publishes a patch per driver build, days or weeks behind
+     * the driver itself.
      *
      * The interrupt priority is set here too. Writing it to the device key
      * after the install does work, but only for the install that just ran:
@@ -1163,15 +1772,38 @@ static BOOL page_tweaks(UiaCtx *ctx, UiaEl *win)
     {
         UiaEl *el = uia_find_by_id(ctx, win, L"MSIPolicy");
         if (el) {
-            log_write(LG_INFO, L"%-44s left at default (exposes no UIA patterns)",
-                      L"MSIPolicy");
+            log_write(LG_INFO, L"%-44s left alone (the manifest asks for "
+                               L"NVCleanstall's own default)", L"MSIPolicy");
             uia_release(el);
         } else {
             log_write(LG_WARN, L"Combo \"MSIPolicy\" not found");
         }
     }
-    combo_pick(ctx, win, L"MSIPriority", tw_int(L"MSIPriority", 3));
-    combo_pick(ctx, win, L"NvEncPatchVersions", tw_int(L"NvEncPatchVersions", 0));
+    combo_pick(ctx, win, L"MSIPriority", tw_int(L"MSIPriority", 3), NULL);
+
+    /* No patch for this driver means the patch comes off, and the same goes
+     * for a patch that simply will not set: NVCleanstall holds the page shut
+     * until the combo has something in it. Either way the run goes on without
+     * the patch rather than losing a staged driver to a dialog nobody asked
+     * for, or shipping a package the installer will later unwind.
+     *
+     * Dropping the patch is a real change to what gets built, so it is said
+     * plainly in the log rather than quietly worked around. Losing the
+     * encoding session limit is a small thing next to a driver that installs
+     * and then removes itself. */
+    if (!combo_pick(ctx, win, L"NvEncPatchVersions",
+                    tw_int(L"NvEncPatchVersions", 0), avail)) {
+        log_write(LG_WARN, L"No NVENC patch for driver %s. Unticking the patch so "
+                           L"the package can still be built - this driver will "
+                           L"install WITHOUT the encoding session limit patch.",
+                  (avail && avail[0]) ? avail : L"(unknown)");
+        if (!ensure_checkbox_id(ctx, win, L"NvEncPatch",
+                                L"Apply NVENC Video Encoding Session Limit Patch", 0)) {
+            log_write(LG_FAIL, L"The NVENC patch could not be unticked either, so "
+                               L"NVCleanstall will not leave this page.");
+            return FALSE;
+        }
+    }
 
     log_write(LG_OK, L"All tweak checkboxes set and read back");
     return click_by_id(ctx, win, ID_BUTTON_NEXT);
@@ -1273,15 +1905,141 @@ static BOOL page_build(UiaCtx *ctx, UiaEl *win, DWORD nvcs_pid,
  *  Main sequence
  * ==================================================================== */
 
-static void close_nvcleanstall(HANDLE proc, DWORD pid)
+/* Ask NVCleanstall to quit. TRUE when it went on its own.
+ *
+ * The distinction matters to combo_read_back: a process that had to be
+ * terminated never reached the code that saves its settings, so there is
+ * nothing of its own in the registry to compare against. */
+static BOOL close_nvcleanstall(HANDLE proc, DWORD pid)
 {
     HWND h = NULL;
+
     if (proc_main_window(pid, &h) && h)
         PostMessageW(h, WM_CLOSE, 0, 0);
-    if (proc && WaitForSingleObject(proc, 8000) == WAIT_TIMEOUT) {
+    if (!proc) return FALSE;
+    if (WaitForSingleObject(proc, 8000) == WAIT_TIMEOUT) {
         log_write(LG_WARN, L"NVCleanstall did not exit; terminating");
         TerminateProcess(proc, 0);
+        return FALSE;
     }
+    return TRUE;
+}
+
+/* Remember a package that installed cleanly.
+ *
+ * This is the whole input to the recovery below, so it is written only after
+ * the installed version has been read back off the machine and matched. A
+ * package that merely built, or merely ran, is not evidence of anything: the
+ * installer that wrecked this machine twice on 8 Dec 2026 exited 0 both
+ * times. */
+static void remember_good_package(const RunConfig *cfg, const wchar_t *pkg,
+                                  const wchar_t *version, const wchar_t *sha)
+{
+    WritePrivateProfileStringW(L"recovery", L"LastGoodPackage", pkg,
+                               cfg->config_ini);
+    WritePrivateProfileStringW(L"recovery", L"LastGoodVersion", version,
+                               cfg->config_ini);
+    WritePrivateProfileStringW(L"recovery", L"LastGoodSha256", sha,
+                               cfg->config_ini);
+    log_write(LG_INFO, L"Recorded as the package to fall back to if a later "
+                       L"install fails.");
+}
+
+/* Put the last driver that installed cleanly back on the machine.
+ *
+ * An install that removes the driver it is replacing and then fails leaves
+ * the machine with no display driver at all. Windows falls back to its basic
+ * adapter, everything that wanted the GPU stops, and the program that caused
+ * it used to print one line and exit. That happened twice on 8 Dec 2026, and
+ * both times the way out was identical and entirely mechanical: run the last
+ * package that worked. There is no reason a person should be left to work
+ * that out from a log while their screen is at 1024x768.
+ *
+ * It is deliberately narrow. One recorded package, the one this program
+ * itself watched install and verified afterwards, hash-pinned the same way
+ * the forward install is, staged to the admin-only directory and run from
+ * there. It does not search the disk or take the newest file it can find: a
+ * wrong guess here costs another twenty minutes and another black screen.
+ *
+ * Returning TRUE means a driver is on the machine again, not that the run
+ * succeeded. The run did not: the caller still reports it as aborted. */
+static BOOL recover_last_good(const RunConfig *cfg, NvDriverInfo *after)
+{
+    wchar_t last[NVDK_MAX_PATH] = L"", want[80] = L"", got[80] = L"";
+    wchar_t staged[NVDK_MAX_PATH];
+    const wchar_t *leaf;
+    DWORD   exitcode = 0;
+    BOOL    writable = TRUE;
+
+    GetPrivateProfileStringW(L"recovery", L"LastGoodPackage", L"", last,
+                             NVDK_MAX_PATH, cfg->config_ini);
+    GetPrivateProfileStringW(L"recovery", L"LastGoodSha256", L"", want,
+                             80, cfg->config_ini);
+
+    if (!last[0]) {
+        log_write(LG_WARN, L"No package is on record as having installed "
+                           L"cleanly, so there is nothing to fall back to. A "
+                           L"driver has to be installed by hand.");
+        return FALSE;
+    }
+    if (!file_present(last)) {
+        log_write(LG_WARN, L"The last package that worked is recorded as %s, "
+                           L"and it is not there any more.", last);
+        return FALSE;
+    }
+
+    log_write(LG_STEP, L"Putting the last working driver back");
+    log_write(LG_INFO, L"Falling back to %s", last);
+
+    /* Pinned exactly as the forward install is. A package kept on the Desktop
+     * for weeks is more exposed than one built minutes ago, not less. */
+    if (!sec_sha256_file(last, got, 80)) {
+        log_write(LG_FAIL, L"Could not hash the fallback package");
+        return FALSE;
+    }
+    if (want[0] && _wcsicmp(want, got) != 0) {
+        log_write(LG_FAIL, L"The fallback package no longer matches the hash "
+                           L"recorded when it installed. Not running it.");
+        return FALSE;
+    }
+
+    leaf = wcsrchr(last, L'\\');
+    _snwprintf(staged, NVDK_MAX_PATH, L"%s\\%s", cfg->exec_dir,
+               leaf ? leaf + 1 : last);
+    staged[NVDK_MAX_PATH - 1] = L'\0';
+
+    if (!CopyFileW(last, staged, FALSE)) {
+        log_write(LG_FAIL, L"Could not stage the fallback package (%lu)",
+                  GetLastError());
+        return FALSE;
+    }
+    if (!sec_path_is_nonadmin_writable(staged, &writable) || writable) {
+        log_write(LG_FAIL, L"The staged fallback package is writable by a "
+                           L"non-admin. Not running it.");
+        DeleteFileW(staged);
+        return FALSE;
+    }
+
+    log_write(LG_INFO, L"Installing it - the screen may go black again.");
+    if (!install_run(staged, T_INSTALL_MS, &exitcode)) {
+        log_write(LG_FAIL, L"The fallback package would not run.");
+        DeleteFileW(staged);
+        return FALSE;
+    }
+    log_write(LG_INFO, L"Fallback installer exit code %lu", exitcode);
+    DeleteFileW(staged);
+
+    Sleep(5000);
+    if (!nv_get_installed(after)) {
+        log_write(LG_FAIL, L"Still no driver after the fallback install. This "
+                           L"one needs a driver put on by hand.");
+        return FALSE;
+    }
+
+    log_write(LG_OK, L"Driver %s is back. The upgrade did not happen, but the "
+                     L"machine is no worse off than before the run.",
+              after->nv_version);
+    return TRUE;
 }
 
 RunResult wizard_run(const RunConfig *cfg, volatile LONG *cancel)
@@ -1298,6 +2056,7 @@ RunResult wizard_run(const RunConfig *cfg, volatile LONG *cancel)
     SYSTEMTIME st;
     RunResult result = RUN_ERROR;
     BOOL up_to_date = FALSE;
+    BOOL tweaks_set = FALSE;
 
     log_write(LG_STEP, L"Preflight");
 
@@ -1430,15 +2189,14 @@ RunResult wizard_run(const RunConfig *cfg, volatile LONG *cancel)
     {
         BOOL ok;
         input_guard(TRUE);
-        ok = page_tweaks(ctx, win);
+        ok = page_tweaks(ctx, win, avail);
         input_guard(FALSE);
         if (!ok) { dump_on_failure(ctx, win); goto cleanup; }
+        tweaks_set = TRUE;
     }
 
     log_write(LG_STEP, L"Downloading and repacking the driver");
     if (!wait_page(ctx, win, PAGE_FINISHED, T_DOWNLOAD_MS, cancel)) { dump_on_failure(ctx, win); goto cleanup; }
-
-    combo_read_back();
 
     if (cfg->dry_run) {
         log_write(LG_OK, L"Dry run: reached the Finished page. Stopping before build.");
@@ -1515,12 +2273,17 @@ RunResult wizard_run(const RunConfig *cfg, volatile LONG *cancel)
         log_write(LG_OK, L"Running a hash-verified copy from the admin-only directory");
     }
 
-    close_nvcleanstall(hproc, pid);
-    CloseHandle(hproc);
-    hproc = NULL;
+    {
+        BOOL exited = close_nvcleanstall(hproc, pid);
 
+        CloseHandle(hproc);
+        hproc = NULL;
+        combo_read_back(tweaks_set, exited);
+    }
+
+    warn_file_holders();
     log_write(LG_INFO, L"Installing the driver - the screen may go black for a moment.");
-    if (!proc_run(runpkg, NULL, FALSE, T_INSTALL_MS, &exitcode, NULL))
+    if (!install_run(runpkg, T_INSTALL_MS, &exitcode))
         goto cleanup;
     log_write(LG_INFO, L"Installer exit code %lu", exitcode);
 
@@ -1536,8 +2299,39 @@ RunResult wizard_run(const RunConfig *cfg, volatile LONG *cancel)
     /* ---- verify the install actually landed ---- */
     log_write(LG_STEP, L"Verifying the installed driver");
     Sleep(3000);
+    /* An installer that exits 0 has not necessarily installed anything. On
+     * 8 Dec 2026 NVIDIA's unwound the whole install, took the old driver with
+     * it, disabled its own services and still reported success, all in 55
+     * seconds against the nine minutes a real install takes. The only thing
+     * that noticed was this check, and all it said was that a version could
+     * not be read. Say what is actually true of the machine instead, and name
+     * the package that is sitting there ready to be run again. */
     if (!nv_get_installed(&after)) {
         log_write(LG_FAIL, L"Could not read the driver version after install");
+        nv_report_missing_driver();
+
+        /* What the 8 Dec 2026 logs actually showed, so nobody else loses an
+         * afternoon to it. Three runs removed the driver and exited within
+         * five seconds, and setupapi recorded the uninstall followed by no
+         * Device Install section at all: the new driver was never attempted,
+         * let alone attempted and failed. The fourth run, after those
+         * teardowns had cleared whatever stood in the way, installed in 27
+         * seconds from the same kind of package. Nothing about the package
+         * changed in between. */
+        log_write(LG_WARN, L"An installer that takes the old driver off and "
+                           L"then stops without putting one on is usually "
+                           L"leftover state from earlier driver installs, not "
+                           L"a bad package.");
+        log_write(LG_WARN, L"The fix is DDU (Display Driver Uninstaller) in "
+                           L"safe mode, then installing the package by hand. "
+                           L"This program cannot do that part for you.");
+        log_write(LG_INFO, L"The package that was built is still at %s.", pkg);
+
+        /* Do not leave the machine without a driver. The run has failed
+         * either way; the only question left is whether it failed with a
+         * working GPU or a dead one. */
+        if (recover_last_good(cfg, &after))
+            result = RUN_ABORTED;
         goto cleanup;
     }
     log_write(LG_INFO, L"Driver is now %s (%s)", after.nv_version, after.raw_version);
@@ -1550,6 +2344,7 @@ RunResult wizard_run(const RunConfig *cfg, volatile LONG *cancel)
         goto cleanup;
     }
     log_write(LG_OK, L"Driver %s installed", after.nv_version);
+    remember_good_package(cfg, pkg, after.nv_version, hash);
 
     /* ---- post-install script ---- */
     log_write(LG_STEP, L"Restoring driver settings (NvPostInstall.ps1)");
@@ -1572,10 +2367,11 @@ RunResult wizard_run(const RunConfig *cfg, volatile LONG *cancel)
     log_write(LG_INFO, L"Script exit code %lu", exitcode);
 
     /* ---- interrupt priority ----
-     * NVCleanstall's combo cannot be automated (it exposes no UIA patterns),
-     * so the value the manifest asks for is written to the GPU's device key
-     * directly and read back. The driver only consults it when the device
-     * restarts, which the reboot below covers. */
+     * The tweak page sets this as well, which is what bakes it into the
+     * package. This write covers the install that just ran, and it is the
+     * half that can read its own result back and prove it. The driver
+     * consults the value when the device restarts, which the reboot below
+     * covers. */
     log_write(LG_STEP, L"Setting GPU interrupt priority");
     {
         int want = tw_int(L"MSIPriority", 3);
@@ -1600,8 +2396,10 @@ cleanup:
     if (win) uia_release(win);
     if (ctx) uia_shutdown(ctx);
     if (hproc) {
-        close_nvcleanstall(hproc, pid);
+        BOOL exited = close_nvcleanstall(hproc, pid);
+
         CloseHandle(hproc);
+        combo_read_back(tweaks_set, exited);
     }
     return result;
 }

@@ -416,6 +416,31 @@ BOOL uia_set_focus(UiaEl *el)
     return SUCCEEDED(IUIAutomationElement_SetFocus(el->e));
 }
 
+/* The AutomationId of whatever holds keyboard focus, anywhere on the desktop.
+ *
+ * SetFocus returning S_OK is not proof that focus moved, and an injected key
+ * goes to the focused control of the window in front rather than to whatever
+ * UI Automation was last asked to focus. This is the one check that says where
+ * the next press will actually land. Empty for a control with no id. */
+BOOL uia_focused_id(UiaCtx *ctx, wchar_t *out, size_t cch)
+{
+    IUIAutomationElement *e = NULL;
+    BSTR aid = NULL;
+
+    if (!ctx || !out || cch == 0) return FALSE;
+    out[0] = L'\0';
+
+    if (FAILED(IUIAutomation_GetFocusedElement(ctx->a, &e)) || !e)
+        return FALSE;
+    if (SUCCEEDED(IUIAutomationElement_get_CurrentAutomationId(e, &aid)) && aid) {
+        wcsncpy(out, aid, cch - 1);
+        out[cch - 1] = L'\0';
+        SysFreeString(aid);
+    }
+    IUIAutomationElement_Release(e);
+    return out[0] != L'\0';
+}
+
 /* Build a "control type == t" condition. Caller releases. */
 static IUIAutomationCondition *type_cond(UiaCtx *ctx, int t)
 {
@@ -428,6 +453,62 @@ static IUIAutomationCondition *type_cond(UiaCtx *ctx, int t)
         c = NULL;
     VariantClear(&v);
     return c;
+}
+
+/* Where an element sits on screen, in physical pixels.
+ *
+ * This program declares itself PerMonitorV2 aware, so these numbers and the
+ * ones a synthesised mouse click works in are the same numbers, on every
+ * monitor and at every scale factor. A control scrolled out of sight reports
+ * an empty rectangle, which is a failure here rather than a click target at
+ * the top left of the screen. */
+BOOL uia_get_rect(UiaEl *el, RECT *out)
+{
+    RECT r;
+
+    if (!el || !out) return FALSE;
+    if (FAILED(IUIAutomationElement_get_CurrentBoundingRectangle(el->e, &r)))
+        return FALSE;
+    if (r.right <= r.left || r.bottom <= r.top) return FALSE;
+    *out = r;
+    return TRUE;
+}
+
+/* Every element of one control type below a root, in tree order.
+ *
+ * Returns how many were stored, or -1 if the search itself failed. The caller
+ * releases each element it receives. This is what reads the entries out of a
+ * combo drop-down: they exist as elements only while the list is down, which
+ * is why a dump of a closed combo shows a control with no children at all. */
+int uia_find_all_of_type(UiaCtx *ctx, UiaEl *root, int ctrl_type,
+                         UiaEl **out, int max)
+{
+    IUIAutomationCondition    *cond = NULL;
+    IUIAutomationElementArray *arr  = NULL;
+    int n = 0, i, kept = 0;
+
+    if (!ctx || !root || !out || max <= 0) return -1;
+
+    cond = type_cond(ctx, ctrl_type);
+    if (!cond) return -1;
+
+    if (FAILED(IUIAutomationElement_FindAll(root->e, SCOPE_DESCENDANTS, cond, &arr))
+            || !arr) {
+        IUIAutomationCondition_Release(cond);
+        return -1;
+    }
+    IUIAutomationCondition_Release(cond);
+
+    IUIAutomationElementArray_get_Length(arr, &n);
+    for (i = 0; i < n && kept < max; i++) {
+        IUIAutomationElement *e = NULL;
+        if (SUCCEEDED(IUIAutomationElementArray_GetElement(arr, i, &e)) && e) {
+            UiaEl *w = wrap(e);
+            if (w) out[kept++] = w;
+        }
+    }
+    IUIAutomationElementArray_Release(arr);
+    return kept;
 }
 
 int uia_list_checked_items(UiaCtx *ctx, UiaEl *root, wchar_t *names_out, size_t cch)

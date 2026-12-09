@@ -106,6 +106,151 @@ BOOL nv_get_installed(NvDriverInfo *out)
     return found;
 }
 
+/* Is an NVIDIA display adapter present on the PCI bus?
+ *
+ * Present means Windows can see the card, whether or not anything is driving
+ * it. The Enum key is the only place that tells "no card" apart from "card
+ * with no driver"; the Display class key that nv_get_installed reads shows
+ * both of them as nothing at all. */
+/* The display adapter class. Windows writes this on every display device
+ * key, while the readable "Class" name beside it is frequently absent. */
+#define DISPLAY_CLASS_GUID L"{4d36e968-e325-11ce-bfc1-08002be10318}"
+
+static BOOL nv_adapter_on_bus(wchar_t *desc, size_t cch)
+{
+    HKEY  pci = NULL;
+    DWORD i = 0;
+    BOOL  found = FALSE;
+
+    if (desc && cch) desc[0] = L'\0';
+
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Enum\\PCI", 0,
+                      KEY_READ | KEY_WOW64_64KEY, &pci) != ERROR_SUCCESS)
+        return FALSE;
+
+    for (; !found; i++) {
+        wchar_t id[256];
+        DWORD   id_cch = 256;
+        HKEY    dev = NULL;
+        DWORD   j = 0;
+
+        if (RegEnumKeyExW(pci, i, id, &id_cch, NULL, NULL, NULL, NULL)
+                != ERROR_SUCCESS)
+            break;
+        if (_wcsnicmp(id, L"VEN_10DE", 8) != 0) continue;
+        if (RegOpenKeyExW(pci, id, 0, KEY_READ | KEY_WOW64_64KEY, &dev)
+                != ERROR_SUCCESS)
+            continue;
+
+        for (;; j++) {
+            wchar_t inst[256];
+            DWORD   inst_cch = 256;
+            HKEY    k = NULL;
+            wchar_t cls[64] = L"";
+            DWORD   cb, type;
+            BOOL    is_display;
+
+            if (RegEnumKeyExW(dev, j, inst, &inst_cch, NULL, NULL, NULL, NULL)
+                    != ERROR_SUCCESS)
+                break;
+            if (RegOpenKeyExW(dev, inst, 0, KEY_READ | KEY_WOW64_64KEY, &k)
+                    != ERROR_SUCCESS)
+                continue;
+
+            /* Class is the readable name, ClassGUID the identifier, and
+             * modern Windows often writes only the second. On this machine
+             * the RTX 3080 key has Class empty and ClassGUID set, so a test
+             * on Class alone reported no NVIDIA card on the bus while Device
+             * Manager was showing the card sitting at code 28. Take either. */
+            cb = sizeof(cls);
+            is_display =
+                RegQueryValueExW(k, L"Class", NULL, &type, (BYTE *)cls, &cb)
+                    == ERROR_SUCCESS && type == REG_SZ &&
+                _wcsicmp(cls, L"Display") == 0;
+
+            if (!is_display) {
+                cb = sizeof(cls);
+                is_display =
+                    RegQueryValueExW(k, L"ClassGUID", NULL, &type,
+                                     (BYTE *)cls, &cb) == ERROR_SUCCESS &&
+                    type == REG_SZ && _wcsicmp(cls, DISPLAY_CLASS_GUID) == 0;
+            }
+
+            if (is_display) {
+
+                if (desc && cch) {
+                    cb = (DWORD)(cch * sizeof(wchar_t));
+                    if (RegQueryValueExW(k, L"DeviceDesc", NULL, &type,
+                                         (BYTE *)desc, &cb) != ERROR_SUCCESS)
+                        desc[0] = L'\0';
+                    desc[cch - 1] = L'\0';
+                }
+                found = TRUE;
+            }
+            RegCloseKey(k);
+            if (found) break;
+        }
+        RegCloseKey(dev);
+    }
+
+    RegCloseKey(pci);
+    return found;
+}
+
+/* Why there is no driver version to read.
+ *
+ * nv_get_installed returning FALSE after an install has just run can mean two
+ * very different things, and the difference is the whole story: either the
+ * card is gone, or the installer took the driver off and left nothing in its
+ * place. On 8 Dec 2026 it was the second. All that was said about it was that
+ * a version could not be read, which is true and useless, and the machine sat
+ * with no display driver at all until it was worked out by hand.
+ *
+ * Everything below comes out of the registry, so it needs no library this
+ * program does not already link. */
+void nv_report_missing_driver(void)
+{
+    wchar_t        desc[256] = L"";
+    const wchar_t *name, *semi;
+    HKEY           svc = NULL;
+
+    if (!nv_adapter_on_bus(desc, 256)) {
+        log_write(LG_FAIL, L"No NVIDIA display adapter is on the PCI bus either, "
+                           L"so this is not a driver problem.");
+        return;
+    }
+
+    /* DeviceDesc reads "@oem12.inf,%nv_dev.2216%;NVIDIA GeForce RTX 3080".
+     * The half after the semicolon is the part meant for people. */
+    semi = wcschr(desc, L';');
+    name = semi ? semi + 1 : desc;
+    if (!name[0]) name = L"NVIDIA display adapter";
+
+    log_write(LG_INFO, L"The card is still on the bus (%s), so it is the driver "
+                       L"that is gone and not the hardware.", name);
+
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SYSTEM\\CurrentControlSet\\Services\\nvlddmkm", 0,
+                      KEY_READ | KEY_WOW64_64KEY, &svc) != ERROR_SUCCESS) {
+        log_write(LG_INFO, L"The nvlddmkm service is not registered at all.");
+    } else {
+        DWORD start = 0, cb = sizeof(start), type = 0;
+
+        if (RegQueryValueExW(svc, L"Start", NULL, &type, (BYTE *)&start, &cb)
+                == ERROR_SUCCESS && type == REG_DWORD)
+            log_write(LG_INFO, L"The nvlddmkm service start type is %lu%s.", start,
+                      start == SERVICE_DISABLED
+                          ? L" (disabled, which is what an uninstall leaves behind)"
+                          : L"");
+        RegCloseKey(svc);
+    }
+
+    log_write(LG_FAIL, L"The installer removed the driver and did not leave a "
+                       L"working one behind. Windows is on its basic display "
+                       L"adapter until a driver is installed.");
+}
+
 /* ====================================================================
  *  Tweak manifest
  *
