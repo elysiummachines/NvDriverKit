@@ -35,7 +35,7 @@
 #include <wchar.h>
 
 #define NVDK_NAME     L"NvDriverKit"
-#define NVDK_VERSION  L"1.2.1"
+#define NVDK_VERSION  L"1.2.2"
 
 /* --------------------------------------------------------------------------
  * Pins. The UI automation below is written against one exact NVCleanstall
@@ -201,6 +201,12 @@ typedef struct {
 
 BOOL nv_get_installed(NvDriverInfo *out);
 
+/* Says in the log why nv_get_installed found nothing: whether the card is
+ * still on the bus, and what state the driver's own service was left in.
+ * For use after an install, where "no version" means the install went
+ * backwards rather than that the machine never had a card. */
+void nv_report_missing_driver(void);
+
 /* "32.0.16.2101" -> "621.01" (last five digits, dot before the final two). */
 BOOL nv_raw_to_nv_version(const wchar_t *raw, wchar_t *out, size_t cch);
 
@@ -302,6 +308,14 @@ BOOL     uia_get_value(UiaEl *el, wchar_t *out, size_t cch);
 BOOL     uia_set_value(UiaEl *el, const wchar_t *text);
 BOOL     uia_scroll_into_view(UiaEl *el);
 BOOL     uia_set_focus(UiaEl *el);                /* pattern-less controls */
+BOOL     uia_focused_id(UiaCtx *ctx, wchar_t *out, size_t cch);
+BOOL     uia_get_rect(UiaEl *el, RECT *out);      /* physical screen pixels */
+
+/* Every element of one control type below a root, in tree order. Returns how
+ * many were stored, or -1 if the search failed; the caller releases each one.
+ * Reads the entries out of an open combo drop-down. */
+int      uia_find_all_of_type(UiaCtx *ctx, UiaEl *root, int ctrl_type,
+                              UiaEl **out, int max);
 
 /* Collect the names of every descendant of the given control type.
  * Used by --probe to re-map the UI after an NVCleanstall update. */

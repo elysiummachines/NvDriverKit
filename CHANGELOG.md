@@ -2,6 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.2] - 2026-12-08
+
+- A run that ends with no driver says what the logs say: an installer that removes the old driver and then stops without installing is leftover state from earlier installs, not a bad package, and the fix is DDU in safe mode followed by installing the built package by hand
+- Programs known to hold NVIDIA driver files open are named before the install starts. On 8 Dec 2026 setupapi listed SignalRGB, Discord and MSI Afterburner holding driver DLLs through the teardowns, each leaving files that survive until a reboot. It warns and does not block, since whether closing Discord is worth it is not this program's call
+- The missing-driver diagnostic reads ClassGUID as well as Class. Windows leaves Class empty on modern device keys, so the check that was meant to say whether the card was still on the bus reported no NVIDIA adapter at all while Device Manager showed the card sitting at code 28
+- The driver installer's confirmation box is answered. NVCleanstall's package opens with a Yes/No asking whether to install the driver, and this program never pressed anything: every install it has completed was finished by a person who happened to be watching. Left alone the installer waits, burning 0.046 seconds of CPU across a full hour, while the run is recorded as a timeout against a process that was never asked to start. Only that box is answered. A Yes button is not on its own a reason to press it, so the dialog has to belong to the installer and has to be asking about installing; anything else is named in the log and left for a person
+- A running install reports its elapsed time every minute, and an install blocked on a dialog says which dialog, instead of counting down an hour in silence
+- The fallback installer goes through the same path, so a recovery cannot stall on the prompt that stalled the install it was recovering from
+- An install that fails and leaves no driver behind is recovered automatically: the last package this program watched install and verified is hash-checked, staged to the admin-only directory and run. The run is still reported as failed, because it was, but the machine ends with a working GPU instead of a basic display adapter. The package that worked is recorded in `[recovery]` in config.ini as it installs
+- The NVENC patch target is the newest entry the list offers, and an entry built for the exact driver when one happens to exist. TechPowerUp publishes a patch per driver build days or weeks behind the build itself, so a freshly released driver normally has none of its own and requiring an exact match would mean never applying the patch at all
+- Among otherwise equal entries the GeForce DCH one is taken, since the list holds an entry per card family and per driver model and this program packages the GeForce DCH driver. The entry that was chosen is named in the log either way
+- A post-install check that cannot read a driver version now says what is actually true of the machine: whether the card is still on the PCI bus, what state the nvlddmkm service was left in, and where the built package is so it can be run again. It used to log one line that was true and useless
+- The Interrupt Priority and NVENC patch combos are set by opening the drop-down and selecting the entry inside it, instead of by key presses. Their entries exist as elements only while the list is down, which is why the controls looked undriveable
+- The entry that was chosen is logged by name, so the NVENC patch target can be read back for the first time
+- Blank entries are not counted when picking by index. The NVENC list opens with a nameless entry above the real ones, and selecting it is exactly what "no version chosen" means to NVCleanstall
+- The read-back compares NVCleanstall's saved settings against the entry that was actually selected rather than against the manifest. NVCleanstall counts that blank entry, so the two numbering schemes differ by one and a working run was being reported as a failure
+- Key presses are now only a fallback for when no drop-down window can be found. Enter is never sent, because on a wizard page it can reach the default button and move the page on
+- A driver with no patch of its own build number no longer stops the run. NVCleanstall selects a matching entry by itself when there is one, which hid the fact that the key presses never moved these combos at all
+- If no patch version can be chosen, the NVENC patch is unticked and the run carries on, with the log saying the driver will install without the encoding session limit patch
+- NVCleanstall is brought to the front before any input is sent, because a synthesised click or key press goes to the window in front and nowhere else
+- The control that actually holds keyboard focus is checked against the one being set, so a press aimed at the wrong control is reported rather than assumed to have worked
+- Input that Windows refuses is logged instead of swallowed, which previously looked identical to a control that ignored it
+- The combo read-back waits for NVCleanstall to exit before reading its settings. It used to ask the moment the Finished page appeared, which read back the manifest this program had written before the run and reported a match whatever the wizard had set
+- A run that had to terminate NVCleanstall says the combo selections cannot be read back, rather than reporting a match against a file it never wrote
+
 ## [1.2.1] - 2026-11-29
 
 - NVCleanstall is located by searching rather than from a path compiled into the binary: beside the exe, one folder up, then the real Downloads folder wherever it has been relocated to

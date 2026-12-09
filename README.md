@@ -375,34 +375,106 @@ page in well under a minute and never pulls the ~800 MB payload. That makes
 <br>
 
 **The Interrupt Policy/Priority and NVENC combos expose nothing to UI
-Automation.** Dumping one reads:
+Automation while they are shut.** Dumping one reads:
 
 ```
 MSIPriority: type=50003 enabled=yes patterns=none 0 descendant(s)
 ```
 
-A ComboBox by control type that exposes *no* UI Automation patterns and has no
-children. ValuePattern, SelectionPattern, ExpandCollapse and LegacyIAccessible
-all come back empty, so there is nothing to select with and nothing to read
-back from the control itself.
+A ComboBox by control type with no patterns and no children: ValuePattern,
+SelectionPattern, ExpandCollapse and LegacyIAccessible all come back empty.
+For three releases that was read as "nothing can drive this", and the combos
+were driven instead by focusing the control and pressing Home and Down.
+**That never worked.** The runs that reached the next page were NVCleanstall
+selecting an entry by itself, which it does when the driver being packaged has
+a patch of its own build number. The first driver to arrive with no exact
+match in the list left the box empty, and the wizard refused to move.
 
-They are driven by keyboard instead. Focus the control, press Home to land on
-the first entry, then one Down per step. Home rather than Down alone, because
-Down moves relative to whatever is already selected and is only correct on a
-combo that starts empty, while Home makes the position absolute and the
-sequence repeatable. Interrupt Priority takes entry 3, High. The NVENC patch
-target takes entry 0, which is the newest driver NVCleanstall offers.
+The dump was telling the truth about a *closed* combo and nothing more. A
+drop-down's entries exist as elements only while the list is down, and they
+live in a window of their own that is not part of the wizard. So the combo is
+now driven the way a person drives it:
 
-The NVENC one is not optional. Ticking the patch without choosing a version
-makes Next raise a modal instead of advancing, and the page wait names that
-dialog rather than sitting on it for the full download timeout.
+1. Click the control to open the list.
+2. Find the process's other visible window and read its `ListItem` children.
+3. Select the entry asked for through its own SelectionItem pattern, or click
+   it if that is refused.
+4. Log the entry by name.
 
-**The read-back comes from NVCleanstall's own settings.** It rewrites
-`PreviousTweaks` from its UI, so what is in that blob after a run is what the
-wizard actually had set. The check is one-directional and the code says so: a
-value that differs from the manifest proves the key presses missed, while a
+Step 4 is the read-back this page has never had, and it looks like this:
+
+```
+[OK]   MSIPriority            entry 3 of 4: "High"
+       NvEncPatchVersions     1 of 192 entries are blank and are not counted
+[OK]   NvEncPatchVersions     entry 0 of at least 191: "621.40 / GeForce / DCH"
+```
+
+That text comes out of the control, so it is what is in the box.
+
+**Blank entries do not count.** The NVENC list opens with a nameless entry
+above the real ones, and selecting it is exactly what "no version chosen"
+means to NVCleanstall: the first version of this code picked it, reported
+success, and was then told to select a patch version. Blanks are dropped
+before the index is applied, so entry 0 is the first real entry.
+
+**The NVENC entry is the newest the list offers.** Each entry reads
+`621.40 / GeForce / DCH`: the build the patch was made for, then what it is
+for. The list is ordered newest first and it lags the driver, because
+TechPowerUp publishes a patch per build days or weeks after that build ships.
+A freshly released driver therefore has no patch of its own, which is the
+normal case and not an error.
+
+An entry built for the exact driver is taken when one happens to exist, since
+it is strictly better. Requiring one would mean the patch is never applied at
+all, which defeats the point of ticking it. Among otherwise equal entries the
+GeForce DCH one wins, because that is the package this program builds, and the
+entry that was chosen is named in the log either way.
+
+An earlier version of this code required an exact match, on the theory that a
+mismatched patch was why a 621.47 package removed the driver already on the
+machine and exited 0 in 55 seconds. That theory was wrong: the same package
+built with no patch at all behaved identically, and setupapi shows those runs
+never attempted an install of any kind. What did cause it is below, under what
+happens when an install removes the driver and stops.
+
+The patch is only dropped when no version will set at all, since NVCleanstall
+holds the page shut until the combo holds something. Interrupt Priority still
+takes entry 3, High, by index.
+
+Key presses stay as a fallback for the case where no drop-down window can be
+found, since they are no worse than doing nothing, and the three checkable
+things around them are logged: that NVCleanstall is the window in front, since
+an injected key goes to the focused control of that window and nowhere else;
+that the control holding keyboard focus is the one being set, since SetFocus
+can report success without focus moving; and that Windows accepted each press.
+Enter is never sent, because on a wizard page it can reach the default button
+and move the page on.
+
+**No usable version unticks the patch.** That covers both a version that will
+not set and a list with nothing built for this driver. Ticking the NVENC patch
+without choosing a version makes Next raise a modal instead of advancing, and
+the page wait names that dialog rather than sitting on it for the full
+download timeout. Rather than lose a staged driver to a dialog, or ship a
+package the installer will later unwind, the patch itself comes off and the
+run goes on without it. That changes what gets built, so the log says so in as
+many words: this driver will install without the encoding session limit patch.
+
+Losing the encoding session limit is a small thing next to a driver that
+installs and then removes itself.
+
+**The registry read-back comes from NVCleanstall's own settings.** It rewrites
+`PreviousTweaks` from its UI as it shuts down, so that blob is what the wizard
+actually had set, and the read has to wait for NVCleanstall to exit. 1.2.1
+asked the moment the Finished page appeared, with NVCleanstall still running,
+which only read back the manifest this program had written before the run: it
+reported a match every time and proved nothing.
+
+Even in the right place that check is one-directional, and the code says so: a
+value that differs from the manifest proves the selection missed, while a
 value that matches is only consistent with success, because the manifest had
-already written that same number before NVCleanstall started.
+already written that same number before NVCleanstall started. A run that had
+to terminate NVCleanstall says so instead of reporting a read-back, because a
+terminated process never saved anything to compare against.
 
 The priority is **also** written straight to the GPU's device key after the
 install:
@@ -456,14 +528,88 @@ The hash pin will stop the run. Then:
 
 </details>
 
+**The installer asks before it installs, and something has to answer.**
+NVCleanstall's package opens a plain Yes/No box titled after the driver:
+
+```
+NVIDIA 621.47 Drivers (Modded by NVCleanstall)
+Do you want to install the NVIDIA 621.47 graphics drivers?
+                                            [ Yes ]  [ No ]
+```
+
+Until version 1.2.2 this program pressed nothing. It launched the package and
+waited an hour for a process that was sitting on that box. Every install the
+tool had ever completed was finished by whoever happened to be at the machine,
+which is not automation. The tell is CPU time: a blocked installer had used
+0.046 seconds of it after eight minutes, where a real one burns tens of seconds
+in its first minute.
+
+Only that box is answered. A Yes button is not by itself a reason to press
+anything, since "restart your computer now?" has one too, so the dialog has to
+belong to the installer process, carry an enabled Yes, and be asking about
+installing. Anything else is named in the log, with its text, and left alone.
+Not every package asks: the 621.40 build goes straight to work, so the wait for
+the box gives up after five minutes rather than failing the run.
+
+**An install that removes the driver and then stops.** This is the failure
+mode that cost an afternoon on 8 Dec 2026, and the logs are unambiguous once
+read. Every driver install writes a `Device Install` section to
+`C:WindowsINFsetupapi.dev.log` carrying the version. That day:
+
+```
+14:47:53  uninstall  621.40 removed     then nothing
+16:05:47  uninstall  621.40 removed     then nothing
+17:37:46  uninstall  621.40 removed     then nothing
+19:57:11  uninstall  621.40 removed
+19:58:41  install    621.47             27 seconds, clean
+```
+
+The first three were not failed installs. The installer tore the old driver
+down, disabled `nvlddmkm` and the Display Container service, and exited two to
+five seconds later without ever attempting to install anything. The exit code
+was 0 each time.
+
+Ruled out by those logs: the NVENC patch (two of the three had none), the
+confirmation box (answered about eight seconds in on the first run, which
+still quit), a pending reboot (the machine did not restart between 05:28 and
+20:00, and the run that worked was inside that same uptime), and locked files
+alone (the run that worked had exactly as many as one that did not).
+
+What is left is state accumulated over repeated driver installs, which is
+what DDU exists to clear. The three teardowns did that job slowly and by
+accident, and the fourth attempt then installed first time. So when a run
+ends with no driver, it says so, names any program holding driver files open,
+and puts the last working driver back by itself.
+
+**The "tampered package" warning is normal.** Every install from an
+NVCleanstall package logs this, including the ones that work:
+
+```
+!!! sig: Failed to verify file '_nvngx.dll' against catalog 'NV_DISP.CAT'
+!!! sig: Driver package appears to be tampered. Filename = nv_dispi.inf
+!   sig: Driver package appears to be tampered, but user wants to install it anyway.
+```
+
+Repacking the driver leaves `_nvngx.dll` no longer matching NVIDIA's catalog
+hash. It is alarming to read and it is not a fault. It is not a reason to
+suspect a package that otherwise installed cleanly.
+
 ## Known Limits
 
 - The automation is validated against **NVCleanstall 1.19.0** only.
-- Combo boxes (Interrupt Priority, NVENC patch target) are set by keyboard
-  rather than through a UI Automation pattern, because they expose none. They
-  are read back from NVCleanstall's own saved settings, where a mismatch proves
-  a selection missed but a match only agrees with success. Interrupt Policy is
-  left at its default.
+- Combo boxes (Interrupt Priority, NVENC patch target) expose no UI Automation
+  pattern while closed, so they are set by opening the drop-down with a mouse
+  click and selecting the entry inside it, which does report back by name.
+  Interrupt Policy is left at its default.
+- **The NVENC patch usually comes from a slightly older driver.** TechPowerUp
+  publishes one patch per driver build and lags the driver by days or weeks, so
+  a freshly released driver has none of its own. The newest on offer is used and
+  named in the log. The patch is only dropped when no version will set at all.
+- **An install can remove the old driver and then stop without installing.**
+  It is leftover state from earlier installs rather than anything wrong with
+  the package, and the fix is DDU. The run warns, names the programs holding
+  driver files open, and puts the last working driver back by itself. See the
+  section above for what the logs showed.
 - Secure Boot is fine. The re-signed package installs via NVCleanstall's own
   root certificate. **Do not enable Memory Integrity (HVCI)**; a patched,
   re-signed driver package will not load with it on.
